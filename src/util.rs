@@ -636,9 +636,17 @@ pub fn validate_enc_string(field: &str, value: Option<&str>) -> Result<(), crate
     Ok(())
 }
 
+/// Upstream's `[EncryptedStringLength(max)]` on a field, which counts UTF-16 code units, as .NET does
+pub fn validate_enc_string_length(field: &str, value: Option<&str>, max: usize) -> Result<(), crate::Error> {
+    if value.is_some_and(|value| value.encode_utf16().nth(max).is_some()) {
+        err!(format!("The field {field} exceeds the maximum encrypted value length of {max} characters."))
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod enc_string_tests {
-    use super::{is_valid_enc_string, validate_enc_string};
+    use super::{is_valid_enc_string, validate_enc_string, validate_enc_string_length};
 
     #[test]
     fn a_missing_value_passes_and_an_invalid_one_names_its_field() {
@@ -646,6 +654,16 @@ mod enc_string_tests {
         assert!(validate_enc_string("Key", Some("4.Y2lwaGVy")).is_ok());
         let err = validate_enc_string("Key", Some("not-an-enc-string")).unwrap_err();
         assert_eq!(err.message(), "Key is not a valid encrypted string.");
+    }
+
+    #[test]
+    fn the_length_counts_utf16_code_units_as_upstream() {
+        assert!(validate_enc_string_length("Key", None, 4).is_ok());
+        assert!(validate_enc_string_length("Key", Some("abcd"), 4).is_ok());
+        // A character outside the basic plane is two code units
+        assert!(validate_enc_string_length("Key", Some("ab\u{1F600}"), 4).is_ok());
+        let err = validate_enc_string_length("Key", Some("abc\u{1F600}"), 4).unwrap_err();
+        assert_eq!(err.message(), "The field Key exceeds the maximum encrypted value length of 4 characters.");
     }
 
     const IV: &str = "AAAAAAAAAAAAAAAAAAAAAA==";

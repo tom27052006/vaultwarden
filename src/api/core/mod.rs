@@ -25,7 +25,7 @@ use rocket::{Catcher, Route, serde::json::Json, serde::json::Value};
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, Notify, UpdateType},
+    api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
     auth::Headers,
     db::{
         DbConn,
@@ -274,10 +274,20 @@ fn api_not_found() -> Json<Value> {
 
 async fn accept_org_invite(
     user: &User,
-    mut member: Membership,
+    member: Membership,
     reset_password_key: Option<String>,
     conn: &DbConn,
 ) -> EmptyResult {
+    let member = save_org_invite_acceptance(member, reset_password_key, conn).await?;
+    send_invite_accepted(user, &member, conn).await
+}
+
+/// The writes of `accept_org_invite`, for a caller that makes them in a transaction and mails once it has landed
+async fn save_org_invite_acceptance(
+    mut member: Membership,
+    reset_password_key: Option<String>,
+    conn: &DbConn,
+) -> ApiResult<Membership> {
     if member.status != MembershipStatus::Invited as i32 {
         err!("User already accepted the invitation");
     }
@@ -288,15 +298,22 @@ async fn accept_org_invite(
     // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
 
-    member.save(conn).await?;
+    // Only while it is still the invitation, see `Membership::save_invite_acceptance`
+    if !member.save_invite_acceptance(conn).await? {
+        err!("User already accepted the invitation");
+    }
+    Ok(member)
+}
 
+/// The mail of `accept_org_invite`
+async fn send_invite_accepted(user: &User, member: &Membership, conn: &DbConn) -> EmptyResult {
     if CONFIG.mail_enabled() {
         let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await else {
             err!("Organization not found.")
         };
         // User was invited to an organization, so they must be confirmed manually after acceptance
-        mail::send_invite_accepted(&user.email, &member.invited_by_email.unwrap_or(org.billing_email), &org.name)
-            .await?;
+        let address = member.invited_by_email.as_deref().unwrap_or(&org.billing_email);
+        mail::send_invite_accepted(&user.email, address, &org.name).await?;
     }
 
     Ok(())

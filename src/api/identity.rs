@@ -31,8 +31,8 @@ use crate::{
         DbConn,
         models::{
             AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, Membership,
-            OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor,
-            TwoFactorIncomplete, TwoFactorType, User, UserId,
+            MembershipStatus, OIDCCodeResponseError, OrgPolicy, Organization, OrganizationApiKey, OrganizationId,
+            SendId, SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
@@ -521,12 +521,45 @@ async fn password_login(
     authenticated_response(&user, &mut device, auth_tokens, twofactor_token, false, conn, ip).await
 }
 
+/// Not upstream: why the account creation that a client runs for an account without keys, master password or admin
+/// approval would fail, if it would. The client posts new keys, enrolls into the account recovery of the organization
+/// that `auto-enroll-status` names, which accepts the invitation, and then trusts the device. Upstream turns on the
+/// policies this needs together with trusted devices. Here an administrator sets them, and a failure would leave keys
+/// that nothing unlocks: without the enrollment, no administrator can approve a device either.
+async fn account_creation_blocker(user: &User, conn: &DbConn) -> Option<&'static str> {
+    // The organization that `auto-enroll-status` names
+    let Some(mut membership) = Membership::find_tde_membership(&user.uuid, conn).await else {
+        return Some("it is no member of an organization with account recovery");
+    };
+    // The enrollment needs the policy, and automatic enrollment keeps the account from withdrawing, as upstream's
+    if !OrgPolicy::org_is_reset_password_auto_enroll(&membership.org_uuid, conn).await {
+        return Some("its organization has no account recovery policy with automatic enrollment, or email is disabled");
+    }
+    if Organization::find_by_uuid(&membership.org_uuid, conn)
+        .await
+        .is_none_or(|org| org.public_key.is_none_or(|key| key.is_empty()))
+    {
+        return Some("its organization has no keys");
+    }
+    // The enrollment accepts the invitation, see `put_reset_password_enrollment`
+    if membership.status == MembershipStatus::Invited as i32 && !CONFIG.sso_allow_unknown_email_verification() {
+        membership.status = MembershipStatus::Accepted as i32;
+        if !OrgPolicy::is_user_allowed(&membership, "join", conn).await {
+            return Some("a policy refuses its invitation");
+        }
+    }
+
+    None
+}
+
 /// Like upstream, `SSO_TRUSTED_DEVICE_ENCRYPTION` standing for the member decryption type of the SSO organization,
-/// whose memberships are the ones of `Membership::find_active_with_account_recovery_by_user`. Only for an account with
-/// a master password: one without sets a master password first.
+/// whose memberships are the ones of `Membership::find_active_with_account_recovery_by_user`.
 /// Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Identity/IdentityServer/UserDecryptionOptionsBuilder.cs>
 async fn trusted_device_option(user: &User, device: &Device, conn: &DbConn) -> Option<Value> {
-    if !CONFIG.sso_trusted_device_encryption() || user.password_hash.is_empty() {
+    let is_tde_active = CONFIG.sso_trusted_device_encryption();
+    let has_master_password = !user.password_hash.is_empty();
+    let is_tde_offboarding = !has_master_password && device.is_trusted() && !is_tde_active;
+    if !is_tde_active && !is_tde_offboarding {
         return None;
     }
 
@@ -543,18 +576,41 @@ async fn trusted_device_option(user: &User, device: &Device, conn: &DbConn) -> O
         .iter()
         .any(|other| other.uuid != device.uuid && DeviceType::can_approve_login_requests(other.atype));
 
+    // Like upstream, an invited or accepted membership counts as well, so an admin provisioned by their first SSO login
+    // is asked for a master password before anyone confirms them
     let memberships = Membership::find_active_with_account_recovery_by_user(&user.uuid, conn).await;
     let has_manage_reset_password_permission = memberships.iter().any(Membership::has_manage_reset_password_role);
     // They are only able to be approved by an admin if they have enrolled in account recovery. Here also only with
     // outbound mail, without which account recovery doesn't hand out the key an approval needs, see
-    // `check_reset_password_applicable`.
+    // `check_reset_password_applicable`: exactly when `post_admin_auth_request` takes the request. Upstream counts the
+    // enrollment whatever the status, as its SSO login turns revoked and removed members away first. The server-wide SSO
+    // here lets them in, without offering an approval that it refuses. To an account with keys and no master password,
+    // the mobile clients then still offer the approval of another device; the web, browser and desktop clients only offer
+    // to set the account up anew, which its keys rule out. A trusted device or the restoration of the membership lets it
+    // in there.
     let has_admin_approval = CONFIG.mail_enabled() && memberships.iter().any(Membership::has_admin_approval);
+
+    if is_tde_active && !device.is_trusted() && !has_master_password && !has_admin_approval {
+        if user.private_key.is_some() || user.public_key.is_some() {
+            // Like upstream, keys that exist are never set up again: once nothing else unlocks them, only another
+            // device of the account can
+            if !has_login_approving_device {
+                warn!(
+                    "Neither a master password, account recovery nor another device unlocks the keys of the account of {}: deleting the account lets its owner start over",
+                    user.email
+                );
+            }
+        } else if let Some(reason) = account_creation_blocker(user, conn).await {
+            warn!("Trusted device encryption isn't offered to the account of {}, as {reason}", user.email);
+            return None;
+        }
+    }
 
     Some(json!({
         "HasAdminApproval": has_admin_approval,
         "HasLoginApprovingDevice": has_login_approving_device,
         "HasManageResetPasswordPermission": has_manage_reset_password_permission,
-        "IsTdeOffboarding": false,
+        "IsTdeOffboarding": is_tde_offboarding,
         "EncryptedPrivateKey": encrypted_private_key,
         "EncryptedUserKey": encrypted_user_key,
     }))

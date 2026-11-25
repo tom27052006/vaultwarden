@@ -14,7 +14,8 @@ use crate::{
     api::{
         AnonymousNotify, ApiResult, EmptyResult, JsonResult, LogOutReason, Notify, PasswordOrOtpData, UpdateType,
         core::{
-            accept_org_invite, log_event, log_user_event, log_user_event_including_accepted_orgs, two_factor::email,
+            log_event, log_user_event, log_user_event_including_accepted_orgs, save_org_invite_acceptance,
+            send_invite_accepted, two_factor::email,
         },
         master_password_policy, push_logout_to_relay, register_push_device, unregister_push_device,
     },
@@ -26,11 +27,11 @@ use crate::{
             AuthRequest, AuthRequestId, AuthRequestType, Cipher, CipherId, Device, DeviceId, DeviceType,
             DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId,
             Membership, MembershipId, MembershipStatus, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send,
-            SendId, SignatureAlgorithm, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
+            SendId, SignatureAlgorithm, SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
     mail,
-    util::{NumberOrString, deser_opt_nonempty_str, format_date, validate_enc_string},
+    util::{NumberOrString, deser_opt_nonempty_str, format_date, validate_enc_string, validate_enc_string_length},
 };
 
 use super::{
@@ -50,6 +51,8 @@ pub fn routes() -> Vec<rocket::Route> {
         post_keys,
         post_password,
         post_set_password,
+        put_update_tde_offboarding_password,
+        post_sso_jit_provision_finish_trusted_device,
         post_kdf,
         get_key_rotation_data,
         post_rotatekey,
@@ -608,7 +611,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let is_new_user = existing_user.is_none();
     let mut user = match existing_user {
         Some(user) => {
-            if !user.password_hash.is_empty() {
+            // A trusted device account has keys but no master password, and registering would replace both. Like
+            // upstream, which never registers an existing user.
+            if !user.password_hash.is_empty() || user.private_key.is_some() || user.public_key.is_some() {
                 err!("Registration not allowed or user already exists")
             }
 
@@ -748,8 +753,9 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
     }
     let mut user = headers.user;
 
-    if user.private_key.is_some() || !user.password_hash.is_empty() {
-        err!("Account already initialized, cannot set password")
+    // A trusted device account has its keys but no master password yet
+    if !user.password_hash.is_empty() {
+        err!("User already has a master password set.")
     }
 
     if data.compat.unprocessable(&user.email) {
@@ -761,7 +767,33 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
-    let account_keys = ValidatedAccountKeys::for_set_password(&data.compat, data.account_keys, data.keys)?;
+    let mut account_keys = ValidatedAccountKeys::for_set_password(&data.compat, data.account_keys, data.keys)?;
+
+    // A trusted device account, which has its keys already
+    let has_keys = user.private_key.is_some() || user.public_key.is_some();
+    let read_keys = (user.private_key.clone(), user.public_key.clone());
+    if has_keys {
+        // Like upstream, the account keeps the keys it has: its V2 path refuses new keys, and its V1 path, through
+        // `KeysRequestModel.ToUser`, only lets the same key pair come along
+        // Ref: <https://github.com/bitwarden/server/blob/e996b536431a535c0f366bc8afa763801395fd8d/src/Core/Auth/UserFeatures/UserMasterPassword/FinishSsoJitProvisionMasterPasswordCommand.cs>
+        if let Some(keys) = account_keys.take() {
+            if keys.is_v2() {
+                err!("User account keys are already initialized.")
+            }
+            if user.private_key.as_ref() != Some(&keys.private_key)
+                || user.public_key.as_ref() != Some(&keys.public_key)
+            {
+                err!("Cannot replace existing key(s) with new key(s).")
+            }
+        }
+
+        // Like upstream's `TdeSetPasswordCommand`, only for a member of the SSO organization. SSO is configured for the
+        // whole server, so any membership counts, and an organization that the request names is checked below.
+        // Ref: <https://github.com/bitwarden/server/blob/c297c41ca1cc8ece6168c10f144e53cee1f3b5d0/src/Core/Auth/UserFeatures/UserMasterPassword/TdeSetPasswordCommand.cs#L36-L52>
+        if Membership::find_by_user(&user.uuid, &conn).await.is_empty() {
+            err!("User not found within organization.")
+        }
+    }
 
     set_kdf_data(&mut user, data.compat.kdf())?;
 
@@ -783,6 +815,7 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
         }
     }
 
+    let mut invitation = None;
     if let Some(identifier) = data.org_identifier
         && identifier != crate::sso::FAKE_SSO_IDENTIFIER
         && identifier != crate::api::admin::FAKE_ADMIN_UUID
@@ -795,26 +828,334 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
             err!("Failed to retrieve the invitation")
         };
 
-        accept_org_invite(&user, membership, None, &conn).await?;
+        // Like upstream's `TdeSetPasswordCommand`, a trusted device account keeps its membership as it is
+        if !has_keys {
+            invitation = Some(membership);
+        }
     }
 
-    if CONFIG.mail_enabled() {
-        mail::send_welcome(&user.email.to_lowercase()).await?;
-    } else {
-        Membership::accept_user_invitations(&user.uuid, &conn).await?;
-    }
+    // In one transaction, which only lands on the account as it was read, and writes only what it sets: the keys of an
+    // account without any, the master password and the acceptance of the invitations. The mails and the event follow
+    // once it has landed, so that a password that wasn't set neither welcomes the user nor shows in the event log.
+    let accepted = conn
+        .transaction(async || {
+            lock_for_first_master_password(&user, &read_keys, &conn).await?;
+            if let Some(account_keys) = &account_keys {
+                if !user.save_if_keys_unset(&conn).await? {
+                    err!("User has existing keypair")
+                }
+                account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
+            }
+            if !user.save_first_master_password(false, &conn).await? {
+                err!("User already has a master password set.")
+            }
+            let accepted = match invitation.take() {
+                Some(membership) => Some(save_org_invite_acceptance(membership, None, &conn).await?),
+                None => None,
+            };
+            // A trusted device account was set up before, upstream neither welcomes it nor accepts anything for it
+            if !has_keys && !CONFIG.mail_enabled() {
+                Membership::accept_user_invitations(&user.uuid, &conn).await?;
+            }
+            Ok(accepted)
+        })
+        .await?;
 
+    if let Some(membership) = accepted
+        && let Err(e) = send_invite_accepted(&user, &membership, &conn).await
+    {
+        error!("Error sending invite accepted email: {e:#?}");
+    }
+    if !has_keys
+        && CONFIG.mail_enabled()
+        && let Err(e) = mail::send_welcome(&user.email.to_lowercase()).await
+    {
+        error!("Error sending welcome email: {e:#?}");
+    }
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-
-    // The key pair first, as in a rotation: if saving the user then fails, the password isn't set either
-    if let Some(account_keys) = account_keys {
-        account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
-    }
-    user.save(&conn).await?;
 
     Ok(Json(json!({
       "object": "set-password",
     })))
+}
+
+/// Upstream's `UpdateTdeOffboardingPasswordRequestModel`, shaped like `ChangePassData`
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTdeOffboardingPasswordData {
+    master_password_hint: Option<String>,
+    authentication_data: Option<AuthenticationData>,
+    unlock_data: Option<UnlockData>,
+
+    // Outdated values, might still be used by older clients
+    new_master_password_hash: Option<String>,
+    key: Option<String>,
+}
+
+/// The master password of a trusted device account once trusted devices are switched off. Upstream asks for the SSO
+/// organization's member decryption to be the master password, here that is `SSO_ENABLED` without
+/// `SSO_TRUSTED_DEVICE_ENCRYPTION`.
+/// Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Core/Auth/UserFeatures/TdeOffboardingPassword/TdeOffboardingPasswordCommand.cs>
+#[put("/accounts/update-tde-offboarding-password", data = "<data>")]
+async fn put_update_tde_offboarding_password(
+    data: Json<UpdateTdeOffboardingPasswordData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    let data = data.into_inner();
+    let mut user = headers.user;
+
+    if data.master_password_hint.as_ref().is_some_and(|hint| hint.encode_utf16().count() > 50) {
+        err!("The field MasterPasswordHint must be a string with a maximum length of 50.")
+    }
+    if data.new_master_password_hash.as_ref().is_some_and(|hash| hash.encode_utf16().count() > 300) {
+        err!("The field NewMasterPasswordHash must be a string with a maximum length of 300.")
+    }
+
+    // Like upstream, the current fields win over the outdated ones
+    let (password_hash, key) = if let (Some(authentication), Some(unlock)) =
+        (data.authentication_data, data.unlock_data)
+    {
+        required(Some(authentication.master_password_authentication_hash.clone()), "MasterPasswordAuthenticationHash")?;
+        authentication.check(&user, &unlock)?;
+        // Like upstream's `KdfSettingsValidator.ValidateAuthenticationAndUnlockData`, the first master password has to
+        // meet the current KDF ranges, `set_kdf_data` below only knows the lower ones every other flow still accepts
+        unlock.kdf.validate_new_settings()?;
+        validate_enc_string("MasterKeyWrappedUserKey", Some(&unlock.master_key_wrapped_user_key))?;
+        check_tde_offboarding(&user, &conn).await?;
+        if !user.password_hash.is_empty() {
+            err!("User already has a master password set.")
+        }
+        if !user.akey.is_empty() {
+            err!("User already has a key set.")
+        }
+        set_kdf_data(&mut user, &unlock.kdf)?;
+        (authentication.master_password_authentication_hash, unlock.master_key_wrapped_user_key)
+    } else {
+        let (Some(password_hash), Some(key)) = (data.new_master_password_hash, data.key) else {
+            err!(
+                "Must provide either new payloads (UnlockData/AuthenticationData) or legacy payloads (NewMasterPasswordHash/Key)."
+            )
+        };
+        if password_hash.trim().is_empty() {
+            err!("Master password is required.")
+        }
+        if key.trim().is_empty() {
+            err!("Key is required.")
+        }
+        if !user.password_hash.is_empty() {
+            err!("User already has a master password.")
+        }
+        check_tde_offboarding(&user, &conn).await?;
+        (password_hash, key)
+    };
+
+    let password_hint = clean_password_hint(data.master_password_hint.as_ref());
+    enforce_password_hint_setting(password_hint.as_ref())?;
+
+    // The new security stamp ends the other sessions in a transaction of its own, so before the one below, in which
+    // only one of two requests at once sets the password, the other one finds it set
+    let read_keys = (user.private_key.clone(), user.public_key.clone());
+    user.set_password(&password_hash, Some(key), true, None, &conn).await?;
+    user.password_hint = password_hint;
+    conn.transaction(async || {
+        lock_for_first_master_password(&user, &read_keys, &conn).await?;
+        if !user.save_first_master_password(true, &conn).await? {
+            err!("User already has a master password set.")
+        }
+        Ok(())
+    })
+    .await?;
+
+    log_user_event(EventType::UserTdeOffboardingPasswordSet, &user.uuid, headers.device.atype, &headers.ip.ip, &conn)
+        .await;
+    nt.send_logout(&user, None, &conn).await;
+
+    Ok(())
+}
+
+/// In a transaction that sets the first master password: holds the account, which has no master password yet and still
+/// the key pair it was read with, so that no other request sets either until the transaction ends.
+async fn lock_for_first_master_password(
+    user: &User,
+    read_keys: &(Option<String>, Option<String>),
+    conn: &DbConn,
+) -> EmptyResult {
+    if !user.lock_without_master_password(conn).await? {
+        err!("User already has a master password set.")
+    }
+    if User::find_by_uuid(&user.uuid, conn)
+        .await
+        .is_none_or(|current| (current.private_key, current.public_key) != *read_keys)
+    {
+        err!("The keys of the account changed meanwhile.")
+    }
+    Ok(())
+}
+
+/// The organization checks of upstream's `TdeOffboardingPasswordCommand`. SSO is configured for the whole server, so
+/// every membership counts as one of an organization with SSO, and the user's SSO link is to the only configuration.
+async fn check_tde_offboarding(user: &User, conn: &DbConn) -> EmptyResult {
+    if Membership::find_by_user(&user.uuid, conn).await.is_empty() {
+        err!("User is not part of any organization that has SSO enabled.")
+    }
+    if SsoUser::find_by_mail(&user.email, conn).await.and_then(|(_, sso_user)| sso_user).is_none() {
+        err!("User is part of no or multiple SSO configurations.")
+    }
+    if !CONFIG.sso_enabled() {
+        err!("Organization SSO configuration not found.")
+    }
+    if CONFIG.sso_trusted_device_encryption() {
+        err!("Organization SSO Member Decryption Type is not Master Password.")
+    }
+    Ok(())
+}
+
+/// Upstream's `SsoJitProvisionFinishTrustedDeviceRequestModel`
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SsoJitProvisionFinishTrustedDeviceData {
+    keys: PostKeysData,
+    organization_id: OrganizationId,
+    account_recovery_key: Option<String>,
+    device_keys: Option<TrustedDeviceKeysData>,
+    accept_organization_invite: bool,
+}
+
+/// Sets up an account without a master password in one request, which upstream's clients send in place of
+/// `post_keys`, `put_reset_password_enrollment` and `put_device_keys` behind a feature flag, and only once the flag is
+/// gone. Like upstream, every check runs before the first write, and the keys of an account that has them are refused.
+/// Here the writes are one transaction as well, so that a failure leaves the account as it was and the client can
+/// start over.
+/// Ref: <https://github.com/bitwarden/server/blob/e996b536431a535c0f366bc8afa763801395fd8d/src/Api/Auth/Controllers/SsoJitProvisionFinishController.cs#L139-L153>
+/// Ref: <https://github.com/bitwarden/server/blob/e996b536431a535c0f366bc8afa763801395fd8d/src/Core/Auth/UserFeatures/DeviceTrust/FinishSsoJitProvisionTrustedDeviceCommand.cs>
+#[post("/sso-jit-provision-finish/trusted-device", data = "<data>")]
+async fn post_sso_jit_provision_finish_trusted_device(
+    data: Json<SsoJitProvisionFinishTrustedDeviceData>,
+    headers: Headers,
+    conn: DbConn,
+) -> EmptyResult {
+    let data = data.into_inner();
+    let Headers {
+        mut user,
+        mut device,
+        ip,
+        ..
+    } = headers;
+    let org_id = data.organization_id;
+
+    // The checks of the request model, which upstream runs on a key that comes along whether it is used or not
+    let account_keys = data.keys.into_account_keys(&mut user)?;
+    validate_enc_string("AccountRecoveryKey", data.account_recovery_key.as_deref())?;
+    validate_enc_string_length("AccountRecoveryKey", data.account_recovery_key.as_deref(), 1000)?;
+    // Like upstream, the enrollment comes with the acceptance of the invitation
+    let reset_password_key = match (data.accept_organization_invite, data.account_recovery_key) {
+        (true, None) => err!("AccountRecoveryKey must be supplied when AcceptOrganizationInvite is true."),
+        (true, key) => key,
+        (false, _) => None,
+    };
+    if let Some(device_keys) = &data.device_keys {
+        validate_enc_string("EncryptedUserKey", Some(&device_keys.encrypted_user_key))?;
+        validate_enc_string("EncryptedPublicKey", Some(&device_keys.encrypted_public_key))?;
+        validate_enc_string("EncryptedPrivateKey", Some(&device_keys.encrypted_private_key))?;
+    }
+
+    // The checks of the command, all before the first write
+    if user.private_key.is_some() || user.public_key.is_some() {
+        err!("User has existing keypair")
+    }
+    // The enrollment isn't verified, which upstream allows for an organization with trusted devices, whose account
+    // recovery policy enrolls automatically. Here that is an organization with that policy, which outbound mail makes
+    // usable, and only for an account without a master password, as in `put_reset_password_enrollment`.
+    if !CONFIG.sso_trusted_device_encryption() || !OrgPolicy::org_is_reset_password_auto_enroll(&org_id, &conn).await {
+        err!("Organization does not use trusted device encryption.")
+    }
+    if !user.password_hash.is_empty() {
+        err!("User already has a master password set.")
+    }
+    let Some(mut membership) =
+        Membership::find_by_user_and_org(&user.uuid, &org_id, &conn).await.filter(Membership::is_not_revoked)
+    else {
+        err!("User not found within organization.")
+    };
+    // Accepted only if the identity provider confirmed the email address, as in `put_reset_password_enrollment`
+    let accepts = reset_password_key.is_some()
+        && membership.status == MembershipStatus::Invited as i32
+        && !CONFIG.sso_allow_unknown_email_verification();
+
+    conn.transaction(async || {
+        // The policy has to stay as it is for the enrollment, see `put_policy`: checked again while the organization is
+        // held
+        if reset_password_key.is_some() {
+            Organization::lock(&org_id, &conn).await?;
+            if !OrgPolicy::org_is_reset_password_auto_enroll(&org_id, &conn).await {
+                err!("Organization does not use trusted device encryption.")
+            }
+        }
+        // Waits for a master password being set meanwhile, and then refuses the account that has one
+        if !user.lock_without_master_password(&conn).await? {
+            err!("User already has a master password set.")
+        }
+        account_keys.apply(&mut user)?;
+        // Keys set up meanwhile by another request are never replaced
+        if !user.save_if_keys_unset(&conn).await? {
+            err!("User has existing keypair")
+        }
+        account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
+
+        if let Some(device_keys) = data.device_keys {
+            device.encrypted_user_key = Some(device_keys.encrypted_user_key);
+            device.encrypted_public_key = Some(device_keys.encrypted_public_key);
+            device.encrypted_private_key = Some(device_keys.encrypted_private_key);
+            device.save_trust_keys(&conn).await?;
+        }
+
+        if let Some(key) = reset_password_key.clone() {
+            let read_status = membership.status;
+            membership.reset_password_key = Some(key);
+            // A new key already wraps the current user key, see `put_reset_password_enrollment`
+            membership.v2_upgrade_token = None;
+            if accepts {
+                membership.status = MembershipStatus::Accepted as i32;
+                OrgPolicy::check_user_allowed(&membership, "join", &conn).await?;
+            }
+            // Only the membership as it was read, which an administrator may have revoked or removed meanwhile
+            if !membership.save_reset_password_enrollment(read_status, &conn).await? {
+                err!("User not found within organization.")
+            }
+            if accepts {
+                Invitation::take(&user.email, &conn).await;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+
+    if reset_password_key.is_some() {
+        log_event(
+            EventType::OrganizationUserResetPasswordEnroll,
+            &membership.uuid,
+            &org_id,
+            &user.uuid,
+            device.atype,
+            &ip.ip,
+            &conn,
+        )
+        .await;
+    }
+
+    if accepts
+        && CONFIG.mail_enabled()
+        && let Some(org) = Organization::find_by_uuid(&org_id, &conn).await
+    {
+        let address = membership.invited_by_email.unwrap_or(org.billing_email);
+        if let Err(e) = mail::send_invite_accepted(&user.email, &address, &org.name).await {
+            error!("Error sending invite accepted email: {e:#?}");
+        }
+    }
+
+    Ok(())
 }
 
 #[get("/accounts/profile")]
@@ -934,6 +1275,36 @@ struct PostKeysData {
     user_key_id: Option<KeyId>,
 }
 
+impl PostKeysData {
+    /// The keys to set up the account with, and for v2 ones the id of their user key on `user`
+    /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Auth/Models/Api/Request/Accounts/KeysRequestModel.cs#L11-L19>
+    fn into_account_keys(self, user: &mut User) -> ApiResult<ValidatedAccountKeys> {
+        let public_key = required(self.public_key, "PublicKey")?;
+        let encrypted_private_key = required(self.encrypted_private_key, "EncryptedPrivateKey")?;
+
+        // `accountKeys` supersedes the flat keys when both are sent
+        let account_keys = match self.account_keys {
+            Some(account_keys) => {
+                let account_keys = account_keys.validate()?;
+                if !account_keys.is_v2() {
+                    err!("AccountKeys are only supported for V2 encryption.")
+                }
+                // A client that predates key ids sends none, and reports it later through `user-key-id`
+                if self.user_key_id.is_some() {
+                    user.key_id = self.user_key_id;
+                }
+                account_keys
+            }
+            None => KeysData {
+                encrypted_private_key,
+                public_key,
+            }
+            .into(),
+        };
+        Ok(account_keys)
+    }
+}
+
 #[post("/accounts/keys", data = "<data>")]
 async fn post_keys(data: Json<PostKeysData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: PostKeysData = data.into_inner();
@@ -945,29 +1316,7 @@ async fn post_keys(data: Json<PostKeysData>, headers: Headers, conn: DbConn) -> 
         err!("User has existing keypair")
     }
 
-    // Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Auth/Models/Api/Request/Accounts/KeysRequestModel.cs#L11-L19>
-    let public_key = required(data.public_key, "PublicKey")?;
-    let encrypted_private_key = required(data.encrypted_private_key, "EncryptedPrivateKey")?;
-
-    // `accountKeys` supersedes the flat keys when both are sent
-    let account_keys = match data.account_keys {
-        Some(account_keys) => {
-            let account_keys = account_keys.validate()?;
-            if !account_keys.is_v2() {
-                err!("AccountKeys are only supported for V2 encryption.")
-            }
-            // A client that predates key ids sends none, and reports it later through `user-key-id`
-            if data.user_key_id.is_some() {
-                user.key_id = data.user_key_id;
-            }
-            account_keys
-        }
-        None => KeysData {
-            encrypted_private_key,
-            public_key,
-        }
-        .into(),
-    };
+    let account_keys = data.into_account_keys(&mut user)?;
 
     save_initial_account_keys(&account_keys, &mut user, &conn).await?;
 
@@ -1352,6 +1701,21 @@ struct UnlockMethodData {
     key_connector_key_wrapped_user_key: Option<String>,
 }
 
+impl UnlockMethodData {
+    fn validate_tde(&self, user: &User) -> EmptyResult {
+        if self.master_password_unlock_data.is_some() || self.key_connector_key_wrapped_user_key.is_some() {
+            err!(
+                "Invalid Tde unlock method request, MasterPasswordUnlockData must be null and KeyConnectorKeyWrappedUserKey must be null"
+            )
+        }
+        // Like upstream's `AccountKeyRotationException`, an unprocessable entity
+        if !user.password_hash.is_empty() || !user.akey.is_empty() {
+            err_code!("User is in an invalid state for TDE key rotation.", Status::UnprocessableEntity.code)
+        }
+        Ok(())
+    }
+}
+
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/KeyManagement/Enums/UnlockMethod.cs#L3-L8>
 #[derive(num_derive::FromPrimitive)]
 enum UnlockMethod {
@@ -1592,6 +1956,29 @@ impl KDFData {
             }
         } else {
             err!("Invalid KdfType")
+        }
+        Ok(())
+    }
+
+    /// Upstream's `KdfSettingsValidator.Validate`, the ranges the KDF of a master password that is being set must be
+    /// in. Like upstream, a type it doesn't know isn't checked.
+    /// Ref: <https://github.com/bitwarden/server/blob/9c109b6b4addad5eb821e263e5cdc25657dc6563/src/Core/Utilities/KdfSettingsValidator.cs#L111-L139>
+    /// Ref: <https://github.com/bitwarden/server/blob/9c109b6b4addad5eb821e263e5cdc25657dc6563/src/Core/KeyManagement/Kdf/KdfConstants.cs#L10-L14>
+    fn validate_new_settings(&self) -> EmptyResult {
+        if self.kdf == UserKdfType::Pbkdf2 as i32 {
+            if !(600_000..=2_000_000).contains(&self.kdf_iterations) {
+                err!("KDF iterations must be between 600000 and 2000000.")
+            }
+        } else if self.kdf == UserKdfType::Argon2id as i32 {
+            if !(2..=10).contains(&self.kdf_iterations) {
+                err!("Argon2 iterations must be between 2 and 10.")
+            }
+            if !self.kdf_memory.is_some_and(|memory| (15..=1024).contains(&memory)) {
+                err!("Argon2 memory must be between 15mb and 1024mb.")
+            }
+            if !self.kdf_parallelism.is_some_and(|parallelism| (1..=16).contains(&parallelism)) {
+                err!("Argon2 parallelism must be between 1 and 16.")
+            }
         }
         Ok(())
     }
@@ -1922,7 +2309,11 @@ async fn post_rotate_user_keys(
             validate_contained_key_id(unlock_data.contained_key_id.as_ref(), data.new_user_key_id.as_ref())?;
             unlock_data.master_key_wrapped_user_key
         }
-        Some(UnlockMethod::Tde) => err!("Trusted device encryption is not supported"),
+        Some(UnlockMethod::Tde) => {
+            data.unlock_method_data.validate_tde(&headers.user)?;
+            // A passwordless account has no master-key-wrapped user key to replace.
+            String::new()
+        }
         Some(UnlockMethod::KeyConnector) => err!("Key connector is not supported"),
         None => err!("Unrecognized unlock method"),
     };
@@ -3096,6 +3487,38 @@ mod tests {
             body[field] = serde_json::json!(value);
             let request: AuthRequestRequest = serde_json::from_value(body).unwrap();
             assert!(request.validate().is_err(), "{field}: {value:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_master_password_needs_the_current_kdf_ranges() {
+        let kdf = |kdf, kdf_iterations, kdf_memory, kdf_parallelism| KDFData {
+            kdf,
+            kdf_iterations,
+            kdf_memory,
+            kdf_parallelism,
+        };
+        let (pbkdf2, argon2) = (UserKdfType::Pbkdf2 as i32, UserKdfType::Argon2id as i32);
+        for (settings, valid) in [
+            (kdf(pbkdf2, 600_000, None, None), true),
+            (kdf(pbkdf2, 2_000_000, None, None), true),
+            (kdf(pbkdf2, 599_999, None, None), false),
+            (kdf(pbkdf2, 100_000, None, None), false),
+            (kdf(pbkdf2, 2_000_001, None, None), false),
+            (kdf(argon2, 2, Some(15), Some(1)), true),
+            (kdf(argon2, 10, Some(1024), Some(16)), true),
+            (kdf(argon2, 1, Some(64), Some(4)), false),
+            (kdf(argon2, 11, Some(64), Some(4)), false),
+            (kdf(argon2, 3, Some(14), Some(4)), false),
+            (kdf(argon2, 3, Some(1025), Some(4)), false),
+            (kdf(argon2, 3, None, Some(4)), false),
+            (kdf(argon2, 3, Some(64), Some(0)), false),
+            (kdf(argon2, 3, Some(64), Some(17)), false),
+            (kdf(argon2, 3, Some(64), None), false),
+            // Like upstream, a type it doesn't know isn't checked here
+            (kdf(7, 1, None, None), true),
+        ] {
+            assert_eq!(settings.validate_new_settings().is_ok(), valid, "{settings:?}");
         }
     }
 

@@ -514,6 +514,57 @@ impl User {
         }
     }
 
+    /// In a transaction, holds the account for a request that needs it to have no master password until it commits, such
+    /// as one that sets the first: false if it has one, also set meanwhile by another request, which waits until then.
+    pub async fn lock_without_master_password(&self, conn: &DbConn) -> ApiResult<bool> {
+        let now = Utc::now().naive_utc();
+        conn.run(move |conn| {
+            diesel::update(
+                users::table.filter(users::uuid.eq(&self.uuid)).filter(users::password_hash.eq(Vec::<u8>::new())),
+            )
+            .set(users::updated_at.eq(now))
+            .execute(conn)
+            .map(|updated| updated == 1)
+            .map_res("Error locking user")
+        })
+        .await
+    }
+
+    /// Saves the first master password of the account, false if it has one: only its columns and, if the request reset
+    /// it, the security stamp, so that a change made to the account meanwhile, such as a stamp reset or a disabled
+    /// account, isn't undone, as a save of the copy read at the start of the request would.
+    pub async fn save_first_master_password(&mut self, with_security_stamp: bool, conn: &DbConn) -> ApiResult<bool> {
+        self.updated_at = Utc::now().naive_utc();
+
+        conn.run(move |conn| {
+            let user =
+                users::table.filter(users::uuid.eq(&self.uuid)).filter(users::password_hash.eq(Vec::<u8>::new()));
+            let master_password = (
+                users::updated_at.eq(self.updated_at),
+                users::password_hash.eq(&self.password_hash),
+                users::salt.eq(&self.salt),
+                users::password_iterations.eq(self.password_iterations),
+                users::password_hint.eq(&self.password_hint),
+                users::akey.eq(&self.akey),
+                users::client_kdf_type.eq(self.client_kdf_type),
+                users::client_kdf_iter.eq(self.client_kdf_iter),
+                users::client_kdf_memory.eq(self.client_kdf_memory),
+                users::client_kdf_parallelism.eq(self.client_kdf_parallelism),
+                users::stamp_exception.eq(&self.stamp_exception),
+            );
+            if with_security_stamp {
+                diesel::update(user)
+                    .set((master_password, users::security_stamp.eq(&self.security_stamp)))
+                    .execute(conn)
+            } else {
+                diesel::update(user).set(master_password).execute(conn)
+            }
+            .map(|updated| updated == 1)
+            .map_res("Error saving user")
+        })
+        .await
+    }
+
     /// Saves the keys of the user, but only while the account still has no key pair: of two requests that set up its
     /// keys at once, one succeeds and the other gets false, instead of the two mixing their keys. Only the key columns
     /// are written, so that a change made to the account meanwhile, such as a new security stamp, isn't undone.
@@ -894,5 +945,81 @@ mod tests {
         assert!(!user(Some("2.iv|data|mac"), Some(2)).has_v2_encryption());
         assert!(!user(Some("7"), Some(2)).has_v2_encryption());
         assert!(!user(None, Some(2)).has_v2_encryption());
+    }
+
+    /// A first master password lands once, on an account without one, and doesn't undo what changed meanwhile on the
+    /// account it was read from, as a save of that copy would: here an administrator disabled it and reset its stamp.
+    #[cfg(sqlite)]
+    #[test]
+    fn a_first_master_password_lands_once_and_undoes_nothing() {
+        use crate::db::test_db;
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new(&format!("{}@example.com", get_uuid()), None);
+            user.private_key = Some(String::from("2.private"));
+            user.public_key = Some(String::from("public"));
+            user.save(&conn).await.unwrap();
+            let mut read = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            let mut second = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+
+            let mut admin = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            admin.enabled = false;
+            admin.security_stamp = String::from("reset");
+            admin.save(&conn).await.unwrap();
+
+            assert!(read.lock_without_master_password(&conn).await.unwrap());
+            read.set_password("hash", Some(String::from("2.akey")), false, None, &conn).await.unwrap();
+            assert!(read.save_first_master_password(false, &conn).await.unwrap());
+            let saved = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            assert!(saved.check_valid_password("hash"));
+            assert_eq!(saved.akey, "2.akey");
+            assert!(!saved.enabled);
+            assert_eq!(saved.security_stamp, "reset");
+
+            assert!(!second.lock_without_master_password(&conn).await.unwrap());
+            second.set_password("other", Some(String::from("2.other")), true, None, &conn).await.unwrap();
+            assert!(!second.save_first_master_password(true, &conn).await.unwrap());
+            let saved = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            assert!(saved.check_valid_password("hash"));
+            assert_eq!(saved.security_stamp, "reset");
+        });
+    }
+
+    /// Of two first master passwords at once, the second waits for the lock of the first, and then finds it set. Only
+    /// against a database server, as `a_locked_organization_waits_for_the_transaction_that_holds_it`.
+    #[cfg(sqlite)]
+    #[test]
+    #[ignore = "needs a database server in VW_TEST_DATABASE_URL"]
+    fn a_second_first_master_password_waits_and_finds_the_first() {
+        assert!(std::env::var_os("VW_TEST_DATABASE_URL").is_some(), "needs a database server in VW_TEST_DATABASE_URL");
+        crate::db::test_db::run(async |db| {
+            let first = db.conn();
+            let mut user = User::new(&format!("{}@example.com", get_uuid()), None);
+            user.save(&first).await.unwrap();
+            let second = db.conn();
+            let mut other = User::find_by_uuid(&user.uuid, &second).await.unwrap();
+            let waiting = first
+                .transaction(async || {
+                    assert!(user.lock_without_master_password(&first).await?);
+                    let waiting = tokio::spawn(async move {
+                        second
+                            .transaction(async || {
+                                let locked = other.lock_without_master_password(&second).await?;
+                                other.set_password("second", None, false, None, &second).await?;
+                                Ok((locked, other.save_first_master_password(false, &second).await?))
+                            })
+                            .await
+                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    assert!(!waiting.is_finished(), "the second request took the account meanwhile");
+                    user.set_password("first", None, false, None, &first).await?;
+                    assert!(user.save_first_master_password(false, &first).await?);
+                    Ok(waiting)
+                })
+                .await
+                .unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap(), (false, false));
+            assert!(User::find_by_uuid(&user.uuid, &first).await.unwrap().check_valid_password("first"));
+        });
     }
 }

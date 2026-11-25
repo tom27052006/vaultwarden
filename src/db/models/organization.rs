@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn,
         schema::{
@@ -761,6 +761,20 @@ impl Organization {
 
     pub async fn find_by_uuid(uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| organizations::table.filter(organizations::uuid.eq(uuid)).first::<Self>(conn).ok()).await
+    }
+
+    /// In a transaction, and before anything else in it, holds the organization until the transaction ends: another
+    /// one that takes it meanwhile waits, and then reads what this one wrote. For the account recovery policy and the
+    /// enrollments of members without a master password, which each check the other.
+    pub async fn lock(uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(organizations::table.filter(organizations::uuid.eq(uuid)))
+                .set(organizations::name.eq(organizations::name))
+                .execute(conn)
+                .map(|_| ())
+                .map_res("Error locking organization")
+        })
+        .await
     }
 
     pub async fn find_by_name(name: &str, conn: &DbConn) -> Option<Self> {
@@ -1573,6 +1587,76 @@ impl Membership {
         candidates.into_iter().min_by(|(a, _), (b, _)| a.cmp(b)).map(|(_, membership)| membership)
     }
 
+    /// Saves the account recovery enrollment of the member, with the status of an invitation that it accepts, only while
+    /// the membership still has the status it was read with. A save of the whole membership would undo what happened to
+    /// it meanwhile: insert it again after its removal, take back its revocation or another change of an administrator.
+    pub async fn save_reset_password_enrollment(&self, read_status: i32, conn: &DbConn) -> ApiResult<bool> {
+        User::update_uuid_revision(&self.user_uuid, conn).await;
+
+        conn.run(move |conn| {
+            diesel::update(
+                users_organizations::table
+                    .filter(users_organizations::uuid.eq(&self.uuid))
+                    .filter(users_organizations::status.eq(read_status)),
+            )
+            .set((
+                users_organizations::status.eq(self.status),
+                users_organizations::reset_password_key.eq(&self.reset_password_key),
+                users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
+            ))
+            .execute(conn)
+            .map(|updated| updated == 1)
+            .map_res("Error saving the account recovery enrollment")
+        })
+        .await
+    }
+
+    /// Saves the acceptance of the member's invitation, see `accept_org_invite`: only while the membership is still that
+    /// invitation, and only the columns the acceptance sets, the inviter's address among them, which nothing else changes
+    /// after the invitation. Upstream updates the whole membership it read: that never inserts it again after its
+    /// removal, but takes back a revocation or another change of an administrator that came meanwhile. A save of the
+    /// whole membership would do both.
+    pub async fn save_invite_acceptance(&self, conn: &DbConn) -> ApiResult<bool> {
+        User::update_uuid_revision(&self.user_uuid, conn).await;
+
+        conn.run(move |conn| {
+            diesel::update(
+                users_organizations::table
+                    .filter(users_organizations::uuid.eq(&self.uuid))
+                    .filter(users_organizations::status.eq(MembershipStatus::Invited as i32)),
+            )
+            .set((
+                users_organizations::status.eq(MembershipStatus::Accepted as i32),
+                users_organizations::reset_password_key.eq(&self.reset_password_key),
+                users_organizations::invited_by_email.eq(&self.invited_by_email),
+            ))
+            .execute(conn)
+            .map(|updated| updated == 1)
+            .map_res("Error accepting the invitation")
+        })
+        .await
+    }
+
+    /// Whether a member of the organization is enrolled in its account recovery without a master password: once their
+    /// trusted devices are gone, only the approval of an administrator or account recovery lets them in again. A revoked
+    /// member as well, whom a restoration brings back with the enrollment.
+    pub async fn org_has_enrolled_without_master_password(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+        let enrolled: Vec<(Option<String>, Vec<u8>)> = conn
+            .run(move |conn| {
+                users_organizations::table
+                    .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
+                    .filter(users_organizations::org_uuid.eq(org_uuid))
+                    .filter(users_organizations::reset_password_key.is_not_null())
+                    .select((users_organizations::reset_password_key, users::password_hash))
+                    .load(conn)
+                    .expect("Error loading the members enrolled in account recovery")
+            })
+            .await;
+        enrolled.iter().any(|(key, password_hash)| {
+            key.as_ref().is_some_and(|key| !key.trim().is_empty()) && password_hash.is_empty()
+        })
+    }
+
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             users_organizations::table
@@ -2157,6 +2241,201 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(picked().await, None);
+        });
+    }
+
+    /// The acceptance only lands on the invitation as it was read: not on a membership removed meanwhile, which a save of
+    /// the whole membership would insert again, nor on one revoked or already accepted, and it keeps what an
+    /// administrator changed meanwhile
+    #[cfg(sqlite)]
+    #[test]
+    fn an_acceptance_lands_only_on_the_invitation() {
+        use crate::db::test_db;
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let invitation = async || {
+                let (_, mut member) = test_db::member(&conn, &org.uuid, User, &[]).await;
+                member.status = MembershipStatus::Invited as i32;
+                member.save(&conn).await.unwrap();
+                member
+            };
+            let accepting = |mut member: Membership| {
+                member.status = MembershipStatus::Accepted as i32;
+                member.reset_password_key = Some(String::from("4.a2V5"));
+                member.invited_by_email = Some(String::from("inviter@example.com"));
+                member
+            };
+            let current = async |member: &Membership| Membership::find_by_uuid(&member.uuid, &conn).await;
+
+            let read = accepting(invitation().await);
+            current(&read).await.unwrap().delete(&conn).await.unwrap();
+            assert!(!read.save_invite_acceptance(&conn).await.unwrap());
+            assert!(current(&read).await.is_none());
+
+            let read = accepting(invitation().await);
+            let mut revoked = current(&read).await.unwrap();
+            assert!(revoked.revoke());
+            revoked.save(&conn).await.unwrap();
+            assert!(!read.save_invite_acceptance(&conn).await.unwrap());
+            let still_revoked = current(&read).await.unwrap();
+            assert_eq!(still_revoked.status, revoked.status);
+            assert!(!still_revoked.is_enrolled_in_account_recovery());
+
+            let read = accepting(invitation().await);
+            let mut changed = current(&read).await.unwrap();
+            changed.set_type(Manager);
+            changed.save(&conn).await.unwrap();
+            assert!(read.save_invite_acceptance(&conn).await.unwrap());
+            let accepted = current(&read).await.unwrap();
+            assert!(accepted.has_status(MembershipStatus::Accepted) && accepted.has_type(Manager));
+            assert!(accepted.is_enrolled_in_account_recovery());
+            assert_eq!(accepted.invited_by_email.as_deref(), Some("inviter@example.com"));
+            assert!(!read.save_invite_acceptance(&conn).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn only_the_automatic_enrollment_of_the_data_auto_enrolls() {
+        for (data, auto_enrolls) in [
+            (None, false),
+            (Some(Value::Null), false),
+            (Some(serde_json::json!({})), false),
+            (Some(serde_json::json!({"autoEnrollEnabled": false})), false),
+            (Some(serde_json::json!({"autoEnrollEnabled": true})), true),
+            (Some(serde_json::json!({"AutoEnrollEnabled": true})), true),
+        ] {
+            assert_eq!(OrgPolicy::reset_password_data_auto_enrolls(data.as_ref()), auto_enrolls, "{data:?}");
+        }
+    }
+
+    #[cfg(sqlite)]
+    async fn save_member(
+        org_uuid: &OrganizationId,
+        master_password: bool,
+        key: Option<&str>,
+        status: i32,
+        conn: &DbConn,
+    ) {
+        let mut user = super::User::new(&format!("{}@example.com", crate::util::get_uuid()), None);
+        if master_password {
+            user.password_hash = vec![1];
+        }
+        user.save(conn).await.unwrap();
+        let mut membership = Membership::new(user.uuid.clone(), org_uuid.clone(), None);
+        membership.status = status;
+        membership.reset_password_key = key.map(String::from);
+        membership.save(conn).await.unwrap();
+    }
+
+    /// Only a member enrolled without a master password depends on the account recovery of its organization, whatever
+    /// the status: an invited one, whose trusted device enrollment happens before anyone confirms them, and a revoked one,
+    /// whom a restoration brings back with the enrollment
+    #[cfg(sqlite)]
+    #[test]
+    fn only_members_enrolled_without_a_master_password_depend_on_account_recovery() {
+        crate::db::test_db::run(async |db| {
+            let conn = db.conn();
+            let (confirmed, key) = (MembershipStatus::Confirmed as i32, Some("4.a2V5"));
+            let org = Organization::new(String::from("Org"), "org@example.com", None, None);
+            org.save(&conn).await.unwrap();
+            let other_org = Organization::new(String::from("Other"), "other@example.com", None, None);
+            other_org.save(&conn).await.unwrap();
+
+            save_member(&org.uuid, true, key, confirmed, &conn).await;
+            save_member(&org.uuid, false, None, confirmed, &conn).await;
+            save_member(&org.uuid, false, Some(" "), confirmed, &conn).await;
+            save_member(&other_org.uuid, false, key, confirmed, &conn).await;
+            assert!(!Membership::org_has_enrolled_without_master_password(&org.uuid, &conn).await);
+
+            for status in [MembershipStatus::Invited as i32, MembershipStatus::Revoked as i32] {
+                let org = Organization::new(String::from("Org"), "org@example.com", None, None);
+                org.save(&conn).await.unwrap();
+                save_member(&org.uuid, false, key, status, &conn).await;
+                assert!(
+                    Membership::org_has_enrolled_without_master_password(&org.uuid, &conn).await,
+                    "status {status}"
+                );
+            }
+        });
+    }
+
+    /// The enrollment only lands on the membership as it was read: not on one revoked or removed meanwhile, which a save
+    /// of the whole membership would bring back, and an acceptance only on the invitation
+    #[cfg(sqlite)]
+    #[test]
+    fn an_enrollment_does_not_bring_back_a_revoked_or_removed_membership() {
+        use crate::db::test_db;
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let (_, read) = test_db::member(&conn, &org.uuid, User, &[]).await;
+            let enrollment = |mut membership: Membership| {
+                membership.reset_password_key = Some(String::from("4.a2V5"));
+                membership
+            };
+
+            let mut revoked = Membership::find_by_uuid(&read.uuid, &conn).await.unwrap();
+            assert!(revoked.revoke());
+            revoked.save(&conn).await.unwrap();
+            let stale = enrollment(Membership::find_by_uuid(&read.uuid, &conn).await.unwrap());
+            let mut stale_active = enrollment(read);
+            stale_active.status = MembershipStatus::Confirmed as i32;
+            assert!(!stale_active.save_reset_password_enrollment(stale_active.status, &conn).await.unwrap());
+            let current = Membership::find_by_uuid(&stale.uuid, &conn).await.unwrap();
+            assert!(!current.is_not_revoked() && current.reset_password_key.is_none());
+
+            current.delete(&conn).await.unwrap();
+            assert!(!stale_active.save_reset_password_enrollment(stale_active.status, &conn).await.unwrap());
+            assert!(Membership::find_by_uuid(&stale_active.uuid, &conn).await.is_none());
+
+            let (_, mut invited) = test_db::member(&conn, &org.uuid, User, &[]).await;
+            invited.status = MembershipStatus::Invited as i32;
+            invited.save(&conn).await.unwrap();
+            let mut accepting = enrollment(Membership::find_by_uuid(&invited.uuid, &conn).await.unwrap());
+            assert!(accepting.save_reset_password_enrollment(accepting.status, &conn).await.unwrap());
+            accepting.status = MembershipStatus::Accepted as i32;
+            assert!(accepting.save_reset_password_enrollment(MembershipStatus::Invited as i32, &conn).await.unwrap());
+            assert!(!accepting.save_reset_password_enrollment(MembershipStatus::Invited as i32, &conn).await.unwrap());
+            let accepted = Membership::find_by_uuid(&invited.uuid, &conn).await.unwrap();
+            assert!(accepted.has_status(MembershipStatus::Accepted) && accepted.is_enrolled_in_account_recovery());
+        });
+    }
+
+    /// `Organization::lock` holds the organization for the transaction that took it: another transaction that takes it
+    /// meanwhile waits, and then reads what the first one wrote. Only against a database server, see `test_db`: SQLite
+    /// serializes its writers by itself, and its shared in-memory test database refuses the second one at once instead.
+    #[cfg(sqlite)]
+    #[test]
+    #[ignore = "needs a database server in VW_TEST_DATABASE_URL"]
+    fn a_locked_organization_waits_for_the_transaction_that_holds_it() {
+        assert!(std::env::var_os("VW_TEST_DATABASE_URL").is_some(), "needs a database server in VW_TEST_DATABASE_URL");
+        crate::db::test_db::run(async |db| {
+            let first = db.conn();
+            let org = crate::db::test_db::organization(&first).await;
+            let second = db.conn();
+            let waiting = first
+                .transaction(async || {
+                    Organization::lock(&org.uuid, &first).await?;
+                    let org_uuid = org.uuid.clone();
+                    let waiting = tokio::spawn(async move {
+                        second
+                            .transaction(async || {
+                                Organization::lock(&org_uuid, &second).await?;
+                                Ok(OrgPolicy::org_has_account_recovery_policy(&org_uuid, &second).await)
+                            })
+                            .await
+                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    assert!(!waiting.is_finished(), "the second transaction took the organization meanwhile");
+                    OrgPolicy::new(org.uuid.clone(), OrgPolicyType::ResetPassword, true, String::from("{}"))
+                        .save(&first)
+                        .await?;
+                    Ok(waiting)
+                })
+                .await
+                .unwrap();
+            assert!(waiting.await.unwrap().unwrap(), "the second transaction didn't read the policy saved first");
         });
     }
 }

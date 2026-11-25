@@ -30,7 +30,10 @@ use crate::{
     },
     mail,
     sso::FAKE_SSO_IDENTIFIER,
-    util::{NumberOrString, convert_json_key_lcase_first, is_valid_enc_string, validate_enc_string},
+    util::{
+        NumberOrString, convert_json_key_lcase_first, is_valid_enc_string, validate_enc_string,
+        validate_enc_string_length,
+    },
 };
 
 use super::accounts::{AuthenticationData, UnlockData, V2UpgradeTokenData};
@@ -371,7 +374,18 @@ async fn get_user_collections(headers: Headers, conn: DbConn) -> Json<Value> {
 #[get("/organizations/<identifier>/auto-enroll-status")]
 async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn) -> JsonResult {
     let org = if identifier == FAKE_SSO_IDENTIFIER {
-        match Membership::find_main_user_org(&headers.user.uuid, &conn).await {
+        // With trusted devices, the SSO organization is the one they go by, which an account without a master password
+        // enrolls in, see `account_creation_blocker` in identity.rs
+        let tde_membership = if CONFIG.sso_trusted_device_encryption() {
+            Membership::find_tde_membership(&headers.user.uuid, &conn).await
+        } else {
+            None
+        };
+        let membership = match tde_membership {
+            Some(membership) => Some(membership),
+            None => Membership::find_main_user_org(&headers.user.uuid, &conn).await,
+        };
+        match membership {
             Some(member) => Organization::find_by_uuid(&member.org_uuid, &conn).await,
             None => None,
         }
@@ -2739,6 +2753,13 @@ async fn put_policy(
         }
     }
 
+    // Upstream keeps account recovery and its automatic enrollment on while its SSO configuration uses trusted devices.
+    // Here it is kept on for the members who depend on it, those without a master password, until they have set one or
+    // are removed, see the save below. Their automatic enrollment keeps any of them from withdrawing.
+    // Ref: <https://github.com/bitwarden/server/blob/e996b536431a535c0f366bc8afa763801395fd8d/src/Core/AdminConsole/OrganizationFeatures/Policies/PolicyEventHandlers/ResetPasswordPolicyEventHandler.cs>
+    let may_drop_account_recovery = pol_type_enum == OrgPolicyType::ResetPassword
+        && !(data.enabled && OrgPolicy::reset_password_data_auto_enrolls(data.data.as_ref()));
+
     if pol_type_enum == OrgPolicyType::FillAssist {
         let fill_assist_data = match data.data.as_ref() {
             None | Some(Value::Null) => FillAssistPolicyData {
@@ -2802,7 +2823,22 @@ async fn put_policy(
     let policy_becomes_enabled = data.enabled && !policy.enabled;
     policy.enabled = data.enabled;
     policy.data = serde_json::to_string(&policy_data)?;
-    policy.save(&conn).await?;
+    if may_drop_account_recovery {
+        // Holds the organization, so that no enrollment of a member without a master password lands between the check
+        // and the save, see `put_reset_password_enrollment`
+        conn.transaction(async || {
+            Organization::lock(&org_id, &conn).await?;
+            if Membership::org_has_enrolled_without_master_password(&org_id, &conn).await {
+                err!(
+                    "Trusted device encryption requires this policy with automatic enrollment while members without a master password are enrolled."
+                )
+            }
+            policy.save(&conn).await
+        })
+        .await?;
+    } else {
+        policy.save(&conn).await?;
+    }
 
     log_event(
         EventType::PolicyUpdated,
@@ -4092,37 +4128,111 @@ async fn put_reset_password_enrollment(
         err!("User to enroll isn't member of required organization", "The user_id and acting user do not match");
     }
 
-    check_reset_password_applicable(&org_id, &conn).await?;
-
     let reset_request = data.into_inner();
+    // The check of upstream's request model
+    validate_enc_string_length("ResetPasswordKey", reset_request.reset_password_key.as_deref(), 1000)?;
+
+    check_reset_password_applicable(&org_id, &conn).await?;
 
     let reset_password_key = reset_request.reset_password_key.filter(|k| !k.is_empty());
     if reset_password_key.is_none() && OrgPolicy::org_is_reset_password_auto_enroll(&org_id, &conn).await {
         err!("Reset password can't be withdrawn due to an enterprise policy");
     }
 
-    if reset_password_key.is_some() {
-        PasswordOrOtpData {
-            master_password_hash: reset_request.master_password_hash,
-            otp: reset_request.otp,
-        }
-        .validate(&mut user, true, &conn)
-        .await?;
+    // Like upstream, an enrollment for trusted devices is not verified. Upstream decides that by the organization, here
+    // it is the enrollment of an account without a master password, which has nothing to verify with.
+    // Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Api/AdminConsole/Controllers/OrganizationUsersController.cs>
+    let trusted_device_enrollment = CONFIG.sso_trusted_device_encryption() && user.password_hash.is_empty();
+
+    // Upstream turns on the automatic enrollment, which forbids withdrawing, together with trusted devices. Here an
+    // administrator sets the policy, so an account that only account recovery can restore can't withdraw either.
+    if reset_password_key.is_none() && trusted_device_enrollment {
+        err!(
+            "Accounts without a master password can't withdraw from account recovery while trusted devices are in use."
+        );
     }
 
-    membership.reset_password_key = reset_password_key;
+    if let Some(key) = &reset_password_key {
+        if trusted_device_enrollment {
+            // Upstream's organizations with trusted devices enroll their members automatically, and only such an
+            // organization enrolls an account without a master password here, see `put_policy`
+            if !OrgPolicy::org_is_reset_password_auto_enroll(&org_id, &conn).await {
+                err!("Organization does not use trusted device encryption.")
+            }
+        } else {
+            PasswordOrOtpData {
+                master_password_hash: reset_request.master_password_hash,
+                otp: reset_request.otp,
+            }
+            .validate(&mut user, true, &conn)
+            .await?;
+        }
+
+        // Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Core/AdminConsole/OrganizationFeatures/OrganizationUsers/UpdateUserResetPasswordEnrollment/UpdateUserResetPasswordEnrollmentCommand.cs>
+        if !is_valid_enc_string(key) {
+            err!("Invalid account recovery key.")
+        }
+    }
+
+    let enrolled = reset_password_key.is_some();
+    let membership_id = membership.uuid.clone();
     // A new key already wraps the current user key and a withdrawal leaves none. An upgrade token left from an earlier
     // V2 upgrade would only get the member unenrolled by the account recovery V2 upgrade.
     membership.v2_upgrade_token = None;
-    membership.save(&conn).await?;
+    membership.reset_password_key = reset_password_key;
+    let saved = if enrolled && trusted_device_enrollment {
+        // The policy has to stay as it is for this enrollment, see `put_policy`: checked again while the organization
+        // is held
+        conn.transaction(async || {
+            Organization::lock(&org_id, &conn).await?;
+            if !OrgPolicy::org_is_reset_password_auto_enroll(&org_id, &conn).await {
+                err!("Organization does not use trusted device encryption.")
+            }
+            membership.save_reset_password_enrollment(membership.status, &conn).await
+        })
+        .await?
+    } else {
+        membership.save_reset_password_enrollment(membership.status, &conn).await?
+    };
+    if !saved {
+        err!("User to enroll isn't member of required organization", "The membership changed meanwhile")
+    }
 
-    let event_type = if membership.reset_password_key.is_some() {
+    let event_type = if enrolled {
         EventType::OrganizationUserResetPasswordEnroll
     } else {
         EventType::OrganizationUserResetPasswordWithdraw
     };
 
-    log_event(event_type, &membership.uuid, &org_id, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    log_event(event_type, &membership_id, &org_id, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+
+    // Like upstream, an enrollment then accepts the invitation. Here only for an account without a master password,
+    // which only logs in with SSO, and only if the identity provider confirmed its email address; any other account
+    // accepts with the mailed token. `account_creation_blocker` in identity.rs foresees this acceptance. Should a
+    // policy refuse it, the enrollment stays, so that an administrator can still approve the member's devices.
+    if enrolled
+        && trusted_device_enrollment
+        && !CONFIG.sso_allow_unknown_email_verification()
+        && membership.status == MembershipStatus::Invited as i32
+    {
+        // As `accept_org_invite`, but only while it is still the invitation, see `save_reset_password_enrollment`
+        membership.status = MembershipStatus::Accepted as i32;
+        OrgPolicy::check_user_allowed(&membership, "join", &conn).await?;
+        if !membership.save_reset_password_enrollment(MembershipStatus::Invited as i32, &conn).await? {
+            err!("User already accepted the invitation")
+        }
+        Invitation::take(&user.email, &conn).await;
+
+        // The enrollment and the acceptance have landed, which a failed mail doesn't undo, as in the JIT endpoint
+        if CONFIG.mail_enabled()
+            && let Some(org) = Organization::find_by_uuid(&org_id, &conn).await
+        {
+            let address = membership.invited_by_email.unwrap_or(org.billing_email);
+            if let Err(e) = mail::send_invite_accepted(&user.email, &address, &org.name).await {
+                error!("Error sending invite accepted email: {e:#?}");
+            }
+        }
+    }
 
     Ok(())
 }
