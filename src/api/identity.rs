@@ -545,9 +545,13 @@ async fn trusted_device_option(user: &User, device: &Device, conn: &DbConn) -> O
 
     let memberships = Membership::find_active_with_account_recovery_by_user(&user.uuid, conn).await;
     let has_manage_reset_password_permission = memberships.iter().any(Membership::has_manage_reset_password_role);
+    // They are only able to be approved by an admin if they have enrolled in account recovery. Here also only with
+    // outbound mail, without which account recovery doesn't hand out the key an approval needs, see
+    // `check_reset_password_applicable`.
+    let has_admin_approval = CONFIG.mail_enabled() && memberships.iter().any(Membership::has_admin_approval);
 
     Some(json!({
-        "HasAdminApproval": false,
+        "HasAdminApproval": has_admin_approval,
         "HasLoginApprovingDevice": has_login_approving_device,
         "HasManageResetPasswordPermission": has_manage_reset_password_permission,
         "IsTdeOffboarding": false,
