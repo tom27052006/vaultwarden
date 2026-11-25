@@ -568,10 +568,15 @@ mod postgresql_migrations {
     }
 }
 
-/// A throwaway SQLite database with the real schema, for tests that need to run queries.
+/// A throwaway SQLite database with the real schema, for tests that need to run queries. With `VW_TEST_DATABASE_URL`
+/// set to a MySQL or PostgreSQL server, as `mysql://user:password@host:3306` or `postgresql://user:password@host:5432`,
+/// a new database on that server instead, dropped after the test. Its user must be allowed to create databases and
+/// triggers. A test that only works against a server is `#[ignore]`d, so that it shows as such without one, and runs
+/// with the others when asked for: `VW_TEST_DATABASE_URL=… cargo test --features sqlite,mysql,postgresql --
+/// --include-ignored --skip util::`, which leaves out the slow checks that `util` ignores.
 #[cfg(all(test, sqlite))]
 pub mod test_db {
-    use super::{DbConn, DbConnManager, sqlite_migrations::MIGRATIONS};
+    use super::{DbConn, DbConnInner, DbConnManager, sqlite_migrations::MIGRATIONS};
     use diesel::{Connection, connection::SimpleConnection, r2d2::Pool, sqlite::SqliteConnection};
     use diesel_migrations::MigrationHarness;
     use std::sync::{Arc, atomic::AtomicBool};
@@ -580,18 +585,100 @@ pub mod test_db {
     pub struct TestDb {
         pool: Pool<DbConnManager>,
         // Keep the named in-memory database alive across pooled connections.
-        _keeper: SqliteConnection,
+        _keeper: Option<SqliteConnection>,
+        // Dropped after the pool, so that no connection uses the database anymore.
+        _server_database: Option<ServerDatabase>,
+    }
+
+    /// A database created on a server for one test, dropped with it
+    struct ServerDatabase {
+        server: String,
+        name: String,
+    }
+
+    impl Drop for ServerDatabase {
+        fn drop(&mut self) {
+            let name = &self.name;
+            let result: Result<(), String> = match self.server.split(':').next() {
+                #[cfg(mysql)]
+                Some("mysql") => diesel::mysql::MysqlConnection::establish(&self.server)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut admin| {
+                        admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name}")).map_err(|e| e.to_string())
+                    }),
+                #[cfg(postgresql)]
+                Some("postgresql" | "postgres") => {
+                    diesel::pg::PgConnection::establish(&format!("{}/postgres", self.server))
+                        .map_err(|e| e.to_string())
+                        .and_then(|mut admin| {
+                            admin
+                                .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                                .map_err(|e| e.to_string())
+                        })
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                eprintln!("Failed to drop the test database {name}: {error}");
+            }
+        }
     }
 
     impl TestDb {
         fn new() -> Self {
+            if let Ok(server) = std::env::var("VW_TEST_DATABASE_URL") {
+                return Self::on_server(server.trim_end_matches('/'));
+            }
             let url = format!("sqlite://{}?mode=memory&cache=shared", crate::util::get_uuid());
             let mut keeper = SqliteConnection::establish(&url).unwrap();
             keeper.run_pending_migrations(MIGRATIONS).unwrap();
             let pool = Pool::builder().max_size(2).build(DbConnManager::new(&url)).unwrap();
             Self {
                 pool,
-                _keeper: keeper,
+                _keeper: Some(keeper),
+                _server_database: None,
+            }
+        }
+
+        /// A new database on the server, migrated as on startup
+        fn on_server(server: &str) -> Self {
+            // Created first, so that the database is also dropped when its migrations fail
+            let server_database = ServerDatabase {
+                server: server.to_owned(),
+                name: format!("vw_test_{}", crate::util::get_uuid().replace('-', "")),
+            };
+            let name = &server_database.name;
+            let url = format!("{server}/{name}");
+            let created = match server.split(':').next() {
+                #[cfg(mysql)]
+                Some("mysql") => {
+                    let mut admin = diesel::mysql::MysqlConnection::establish(server).unwrap();
+                    admin
+                        .batch_execute(&format!(
+                            "CREATE DATABASE {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                        ))
+                        .unwrap();
+                    super::mysql_migrations::run_migrations(&url).unwrap();
+                    true
+                }
+                #[cfg(postgresql)]
+                Some("postgresql" | "postgres") => {
+                    let mut admin = diesel::pg::PgConnection::establish(&format!("{server}/postgres")).unwrap();
+                    admin.batch_execute(&format!("CREATE DATABASE {name}")).unwrap();
+                    super::postgresql_migrations::run_migrations(&url).unwrap();
+                    true
+                }
+                _ => false,
+            };
+            assert!(
+                created,
+                "`VW_TEST_DATABASE_URL` needs a mysql:// or postgresql:// URL and the feature of its database"
+            );
+            let pool = Pool::builder().max_size(2).build(DbConnManager::new(&url)).unwrap();
+            Self {
+                pool,
+                _keeper: None,
+                _server_database: Some(server_database),
             }
         }
 
@@ -604,11 +691,58 @@ pub mod test_db {
         }
     }
 
+    /// Makes every insert into `table` fail, until [`allow_inserts`]
+    pub async fn reject_inserts(conn: &DbConn, table: &'static str) {
+        conn.run(move |c| {
+            let sql = match c {
+                DbConnInner::Sqlite(_) => format!(
+                    "CREATE TRIGGER reject_inserts_{table} BEFORE INSERT ON {table} \
+                        BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+                ),
+                #[cfg(mysql)]
+                DbConnInner::Mysql(_) => format!(
+                    "CREATE TRIGGER reject_inserts_{table} BEFORE INSERT ON {table} FOR EACH ROW \
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test failure'"
+                ),
+                #[cfg(postgresql)]
+                DbConnInner::Postgresql(_) => format!(
+                    "CREATE FUNCTION reject_inserts_{table}() RETURNS trigger LANGUAGE plpgsql AS \
+                        $$ BEGIN RAISE EXCEPTION 'test failure'; END $$; \
+                    CREATE TRIGGER reject_inserts_{table} BEFORE INSERT ON {table} \
+                        FOR EACH ROW EXECUTE FUNCTION reject_inserts_{table}()"
+                ),
+            };
+            c.batch_execute(&sql)
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Ends [`reject_inserts`]
+    pub async fn allow_inserts(conn: &DbConn, table: &'static str) {
+        conn.run(move |c| {
+            let sql = match c {
+                DbConnInner::Sqlite(_) => format!("DROP TRIGGER IF EXISTS reject_inserts_{table}"),
+                #[cfg(mysql)]
+                DbConnInner::Mysql(_) => format!("DROP TRIGGER IF EXISTS reject_inserts_{table}"),
+                #[cfg(postgresql)]
+                DbConnInner::Postgresql(_) => format!(
+                    "DROP TRIGGER IF EXISTS reject_inserts_{table} ON {table}; \
+                    DROP FUNCTION IF EXISTS reject_inserts_{table}()"
+                ),
+            };
+            c.batch_execute(&sql)
+        })
+        .await
+        .unwrap();
+    }
+
     // CONFIG must initialize in a child process: the DNS bootstrap test needs it uninitialized.
     pub fn run(test: impl AsyncFnOnce(&TestDb)) {
         if std::env::var_os("VAULTWARDEN_ISOLATED_CONFIG_TEST").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                // An ignored test only gets here when it was asked for, and has to run in the child as well
+                .args(["--exact", std::thread::current().name().unwrap(), "--include-ignored", "--nocapture"])
                 .env("VAULTWARDEN_ISOLATED_CONFIG_TEST", "1")
                 .env("DATABASE_URL", "sqlite://:memory:")
                 // Keep a local `.env` out of the tests, such as SMTP settings that would send mail
@@ -630,10 +764,13 @@ pub mod test_db {
             );
             return;
         }
-        // DbConn::run uses block_in_place, requiring a multi-threaded runtime.
-        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+        let db = TestDb::new();
+        // DbConn::run uses block_in_place, requiring a multi-threaded runtime. It goes before the database, which needs
+        // back the connections that DbConn::drop returns in blocking tasks.
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
             super::models::test_flag::CUSTOM_ROLES_ENABLED.set(Some(true));
-            test(&TestDb::new()).await;
+            test(&db).await;
         });
     }
 
@@ -768,7 +905,9 @@ pub mod test_db {
 
     #[test]
     fn collection_and_cipher_access_requires_active_membership_and_enabled_groups() {
-        use super::models::{Cipher, CipherAccessScope, CollectionCipher, CollectionUser, test_flag};
+        use super::models::{
+            Cipher, CipherAccessScope, CollectionCipher, CollectionGroup, CollectionUser, Group, GroupUser, test_flag,
+        };
         use crate::{
             api::core::{CipherSyncData, CipherSyncType},
             auth::{CollectionAction, custom_member_may},
@@ -801,12 +940,13 @@ pub mod test_db {
             cipher.organization_uuid = Some(org.uuid.clone());
             member.set_custom_permissions(&std::collections::HashSet::new());
             member.save(&conn).await.unwrap();
-            let sql=format!("INSERT INTO groups (uuid,organizations_uuid,name,access_all,creation_date,revision_date)
-                VALUES ('g','{}','Group',FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
-                INSERT INTO groups_users (groups_uuid,users_organizations_uuid) VALUES ('g','{}');
-                INSERT INTO collections_groups (collections_uuid,groups_uuid,read_only,hide_passwords,manage) VALUES ('{}','g',FALSE,FALSE,TRUE);",
-                org.uuid,member.uuid,collection.uuid);
-            conn.run(move |c| c.batch_execute(&sql)).await.unwrap();
+            let mut group = Group::new(org.uuid.clone(), "Group".into(), false, None);
+            group.save(&conn).await.unwrap();
+            GroupUser::new(group.uuid.clone(), member.uuid.clone()).save(&conn).await.unwrap();
+            CollectionGroup::new(collection.uuid.clone(), group.uuid, false, false, true)
+                .save(&org.uuid, &conn)
+                .await
+                .unwrap();
             for status in [2, 1, -3, -126] {
                 member.status = status;
                 member.save(&conn).await.unwrap();

@@ -2326,7 +2326,6 @@ mod org_import_tests {
         api::notifications::{WS_USERS, WebSocketUsers},
         db::{models::test_flag, test_db},
     };
-    use diesel::connection::SimpleConnection;
     use std::sync::Arc;
 
     #[test]
@@ -2360,16 +2359,22 @@ mod org_import_tests {
                     "collections":[{"name":"New"}],"collectionRelationships":[{"key":0,"value":0}]});
                 match case {
                     "authorization" => {
-                        let existing=test_db::collection(&conn,&org.uuid).await;
-                        payload["collections"].as_array_mut().unwrap().push(json!({"name":"Existing","id":existing.uuid}));
+                        let existing = test_db::collection(&conn, &org.uuid).await;
+                        payload["collections"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"name":"Existing","id":existing.uuid}));
                     }
                     "cipher" => {
-                        payload["ciphers"].as_array_mut().unwrap().push(json!({"name":"Invalid","type":99,"encryptedFor":user.uuid,"secureNote":{"type":0}}));
+                        payload["ciphers"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"name":"Invalid","type":99,"encryptedFor":user.uuid,"secureNote":{"type":0}}));
                         payload["collectionRelationships"].as_array_mut().unwrap().push(json!({"key":1,"value":0}));
                     }
-                    "rollback" => conn.run(|c| c.batch_execute("CREATE TRIGGER reject_link BEFORE INSERT ON ciphers_collections BEGIN SELECT RAISE(ABORT,'test failure'); END")).await.unwrap(),
-                    "index" => payload["collectionRelationships"][0]["value"]=json!(1),
-                    "export" => payload["collectionRelationships"]=json!([]),
+                    "rollback" => test_db::reject_inserts(&conn, "ciphers_collections").await,
+                    "index" => payload["collectionRelationships"][0]["value"] = json!(1),
+                    "export" => payload["collectionRelationships"] = json!([]),
                     _ => {}
                 }
                 let user_id = user.uuid.clone();
@@ -2394,7 +2399,7 @@ mod org_import_tests {
                     notify.into(),
                 )
                 .await;
-                conn.run(|c| c.batch_execute("DROP TRIGGER IF EXISTS reject_link")).await.unwrap();
+                test_db::allow_inserts(&conn, "ciphers_collections").await;
                 let success = matches!(case, "owner" | "admin" | "custom" | "legacy" | "export");
                 assert_eq!(result.is_ok(), success, "{case}");
                 assert_eq!(

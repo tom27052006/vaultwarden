@@ -6,7 +6,7 @@ use std::cmp;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     auth::DEFAULT_ACCESS_VALIDITY,
     crypto,
     db::{
@@ -49,7 +49,11 @@ pub struct User {
     pub password_hint: Option<String>,
 
     pub akey: String,
+    // No save writes the keys away: a copy of the account read before they were set, by a request that then saves
+    // something else, leaves them as they are. Nothing removes the keys of an account once it has them.
+    #[diesel(treat_none_as_null = false)]
     pub private_key: Option<String>,
+    #[diesel(treat_none_as_null = false)]
     pub public_key: Option<String>,
 
     #[diesel(column_name = "totp_secret")] // Note, this is only added to the UserDb structs, not to User
@@ -75,9 +79,13 @@ pub struct User {
 
     pub key_id: Option<KeyId>,
 
-    // The v2 state: all set, with a `user_signature_key_pairs` row, or none, see `User::is_v2`
+    // The v2 state: all set, with a `user_signature_key_pairs` row, or none, see `User::is_v2`. Kept by a save without
+    // them, as the keys above.
+    #[diesel(treat_none_as_null = false)]
     pub signed_public_key: Option<String>,
+    #[diesel(treat_none_as_null = false)]
     pub security_state: Option<String>,
+    #[diesel(treat_none_as_null = false)]
     pub security_version: Option<i32>,
     /// JSON `{"wrappedUserKey1", "wrappedUserKey2"}` for sessions that still hold the v1 user key. Opaque to us.
     pub v2_upgrade_token: Option<String>,
@@ -504,6 +512,35 @@ impl User {
         } else {
             Ok(())
         }
+    }
+
+    /// Saves the keys of the user, but only while the account still has no key pair: of two requests that set up its
+    /// keys at once, one succeeds and the other gets false, instead of the two mixing their keys. Only the key columns
+    /// are written, so that a change made to the account meanwhile, such as a new security stamp, isn't undone.
+    pub async fn save_if_keys_unset(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        self.updated_at = Utc::now().naive_utc();
+
+        conn.run(move |conn| {
+            diesel::update(
+                users::table
+                    .filter(users::uuid.eq(&self.uuid))
+                    .filter(users::private_key.is_null())
+                    .filter(users::public_key.is_null()),
+            )
+            .set((
+                users::updated_at.eq(self.updated_at),
+                users::private_key.eq(&self.private_key),
+                users::public_key.eq(&self.public_key),
+                users::signed_public_key.eq(&self.signed_public_key),
+                users::security_state.eq(&self.security_state),
+                users::security_version.eq(self.security_version),
+                users::key_id.eq(&self.key_id),
+            ))
+            .execute(conn)
+            .map(|updated| updated == 1)
+            .map_res("Error saving user")
+        })
+        .await
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
