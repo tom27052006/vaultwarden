@@ -341,6 +341,15 @@ impl OrgPolicy {
         Ok(())
     }
 
+    /// Whether the account recovery policy of the organization is on, which upstream keeps on while its SSO
+    /// configuration uses trusted devices. Unlike `org_is_reset_password_auto_enroll`, also without outbound mail: a
+    /// member enrolled before keeps what the enrollment gives, such as the approval of a new device by an administrator.
+    pub async fn org_has_account_recovery_policy(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+        Self::find_by_org_and_type(org_uuid, OrgPolicyType::ResetPassword, conn)
+            .await
+            .is_some_and(|policy| policy.enabled)
+    }
+
     pub async fn org_is_reset_password_auto_enroll(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
         // Account recovery depends on outbound mail. When SMTP is disabled, treat the
         // auto-enroll policy as inactive so invites/registration are not forced to

@@ -628,6 +628,77 @@ fn is_valid_base64_piece(piece: &str, decoded_len: Option<usize>) -> bool {
         && decoded_len.is_none_or(|len| bytes.len() / 4 * 3 - padding == len)
 }
 
+/// Upstream's `[EncryptedString]` on a field: refuses a value, if there is one, that isn't an `EncString`.
+pub fn validate_enc_string(field: &str, value: Option<&str>) -> Result<(), crate::Error> {
+    if value.is_some_and(|value| !is_valid_enc_string(value)) {
+        err!(format!("{field} is not a valid encrypted string."))
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod enc_string_tests {
+    use super::{is_valid_enc_string, validate_enc_string};
+
+    #[test]
+    fn a_missing_value_passes_and_an_invalid_one_names_its_field() {
+        assert!(validate_enc_string("Key", None).is_ok());
+        assert!(validate_enc_string("Key", Some("4.Y2lwaGVy")).is_ok());
+        let err = validate_enc_string("Key", Some("not-an-enc-string")).unwrap_err();
+        assert_eq!(err.message(), "Key is not a valid encrypted string.");
+    }
+
+    const IV: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+    const MAC: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn well_formed_enc_strings_are_accepted() {
+        for value in [
+            format!("0.{IV}|Y2lwaGVy"),
+            format!("2.{IV}|Y2lwaGVy|{MAC}"),
+            String::from("3.Y2lwaGVy"),
+            String::from("4.Y2lwaGVy"),
+            String::from("5.Y2lwaGVy|bWFj"),
+            String::from("6.Y2lwaGVy|bWFj"),
+            String::from("7.Y29zZWJ5dGVz"),
+            String::from("07.Y29zZWJ5dGVz"),
+            format!("{IV}|Y2lwaGVy"),
+            format!("{IV}|Y2lwaGVy|{MAC}"),
+            String::from("4.QR=="),
+        ] {
+            assert!(is_valid_enc_string(&value), "{value}");
+        }
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        for value in [
+            String::new(),
+            String::from("not-an-enc-string"),
+            String::from("2."),
+            String::from(".Y2lwaGVy"),
+            format!("1.{IV}|Y2lwaGVy|{MAC}"),
+            String::from("8.Y2lwaGVy"),
+            String::from("256.Y2lwaGVy"),
+            String::from("-1.Y2lwaGVy"),
+            String::from("AesCbc128_HmacSha256_B64.Y2lwaGVy"),
+            format!("2.{IV}|Y2lwaGVy"),
+            format!("2.{IV}|Y2lwaGVy|{MAC}|Y2lwaGVy"),
+            format!("2.aXY=|Y2lwaGVy|{MAC}"),
+            format!("2.{IV}|Y2lwaGVy|bWFj"),
+            format!("2.{IV}||{MAC}"),
+            String::from("4.Y2lwaGVy|bWFj"),
+            String::from("4.Y2lwaGV"),
+            String::from("4.===="),
+            String::from("4.Y2lw=GVy"),
+            String::from("4.Y2lw-GVy"),
+            String::from("Y2lwaGVy"),
+        ] {
+            assert!(!is_valid_enc_string(&value), "{value}");
+        }
+    }
+}
+
 //
 // Deployment environment methods
 //
