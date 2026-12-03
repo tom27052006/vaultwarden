@@ -84,6 +84,17 @@ pub struct FillAssistPolicyData {
     pub rules_url: Option<String>,
 }
 
+/// A TwoFactor or SingleOrg requirement which a membership doesn't meet, see `OrgPolicy::policy_violations`
+#[derive(PartialEq, Eq)]
+pub enum PolicyViolation {
+    /// The organization requires two-step login, which the user hasn't enabled
+    TwoFactorMissing,
+    /// Another organization of the user doesn't allow being a member of other organizations
+    SingleOrgOther,
+    /// The organization doesn't allow being a member of other organizations
+    SingleOrgThis,
+}
+
 /// Local methods
 impl OrgPolicy {
     pub fn new(org_uuid: OrganizationId, atype: OrgPolicyType, enabled: bool, data: String) -> Self {
@@ -297,26 +308,21 @@ impl OrgPolicy {
         false
     }
 
-    pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
+    /// The TwoFactor and SingleOrg requirements the membership doesn't meet for `action`, without changing anything.
+    /// See `check_user_allowed`.
+    pub async fn policy_violations(m: &Membership, action: &str, conn: &DbConn) -> Vec<PolicyViolation> {
+        let mut violations = Vec::new();
         if m.atype < MembershipType::Admin && m.status > (MembershipStatus::Invited as i32) {
-            // Enforce TwoFactor/TwoStep login
             if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn).await
                 && p.enabled
                 && TwoFactor::find_by_user(&m.user_uuid, conn).await.is_empty()
             {
-                if CONFIG.email_2fa_auto_fallback() {
-                    two_factor::email::find_and_activate_email_2fa(&m.user_uuid, conn).await?;
-                } else {
-                    err!(format!("Cannot {} because 2FA is required (membership {})", action, m.uuid));
-                }
+                violations.push(PolicyViolation::TwoFactorMissing);
             }
 
             // Check if the user is part of another Organization with SingleOrg activated
             if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await {
-                err!(format!(
-                    "Cannot {} because another organization policy forbids it (membership {})",
-                    action, m.uuid
-                ));
+                violations.push(PolicyViolation::SingleOrgOther);
             }
 
             if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::SingleOrg, conn).await
@@ -330,12 +336,34 @@ impl OrgPolicy {
                     Membership::count_accepted_confirmed_or_revoked_by_user(&m.user_uuid, &m.org_uuid, conn).await
                 };
                 if other_memberships > 0 {
-                    err!(format!(
-                        "Cannot {} because the organization policy forbids being part of other organization (membership {})",
-                        action, m.uuid
-                    ));
+                    violations.push(PolicyViolation::SingleOrgThis);
                 }
             }
+        }
+        violations
+    }
+
+    pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
+        let violations = Self::policy_violations(m, action, conn).await;
+
+        // Enforce TwoFactor/TwoStep login
+        if violations.contains(&PolicyViolation::TwoFactorMissing) {
+            if CONFIG.email_2fa_auto_fallback() {
+                two_factor::email::find_and_activate_email_2fa(&m.user_uuid, conn).await?;
+            } else {
+                err!(format!("Cannot {} because 2FA is required (membership {})", action, m.uuid));
+            }
+        }
+
+        if violations.contains(&PolicyViolation::SingleOrgOther) {
+            err!(format!("Cannot {} because another organization policy forbids it (membership {})", action, m.uuid));
+        }
+
+        if violations.contains(&PolicyViolation::SingleOrgThis) {
+            err!(format!(
+                "Cannot {} because the organization policy forbids being part of other organization (membership {})",
+                action, m.uuid
+            ));
         }
 
         Ok(())

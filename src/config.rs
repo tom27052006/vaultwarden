@@ -692,6 +692,9 @@ make_config! {
         org_creation_users:     String, true,   def,    String::new();
         /// Allow invitations |> Controls whether users can be invited by organization admins, even when signups are otherwise disabled
         invitations_allowed:    bool,   true,   def,    true;
+        /// Invite link email verification |> Users have to verify their email address before they can join an organization through an invite link.
+        /// Only then the allowed email domains of a link protect it. If disabled, admins get warned when sharing a link, and registering through a link only verifies the address with SIGNUPS_VERIFY
+        invite_link_email_verification: bool, true, def, true;
         /// Invitation token expiration time (in hours) |> The number of hours after which an organization invite token, emergency access invite token,
         /// email verification token and deletion request token will expire (must be at least 1)
         invitation_expiration_hours: u16, false, def, 120;
@@ -1559,12 +1562,19 @@ pub enum PathType {
     RsaKey,
 }
 
+/// Lets the clients confirm a member joining through an invite link of an organization, with the organization key
+/// the invite of the link contains. Like upstream, the clients then also finish an SSO sign-up through the
+/// `sso-jit-provision-finish` endpoints.
+pub const INVITE_LINK_AUTO_CONFIRM_FEATURE: &str = "pm-34429-invite-link-auto-confirm";
+
 // Official available feature flags can be found here:
 // Server (v2026.2.1): https://github.com/bitwarden/server/blob/0e42725d0837bd1c0dabd864ff621a579959744b/src/Core/Constants.cs#L135
 // Client (v2026.2.1): https://github.com/bitwarden/clients/blob/f96380c3138291a028bdd2c7a5fee540d5c98ba5/libs/common/src/enums/feature-flag.enum.ts#L12
 // Android (v2026.2.1): https://github.com/bitwarden/android/blob/6902c19c0093fa476bbf74ccaa70c9f14afbb82f/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
 // iOS (v2026.2.1): https://github.com/bitwarden/ios/blob/cdd9ba1770ca2ffc098d02d12cc3208e3a830454/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
 pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
+    // Admin Console Team
+    INVITE_LINK_AUTO_CONFIRM_FEATURE,
     // Auth Team
     "pm-5594-safari-account-switching",
     "pm-32413-multi-client-password-management",

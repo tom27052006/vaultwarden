@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId, GroupUser, KeyId,
-    OrgPolicy, OrgPolicyType, TwoFactor, User, UserId,
+    OrgInviteLink, OrgPolicy, OrgPolicyType, TwoFactor, User, UserId,
 };
 
 /// A membership whose account recovery key still wraps the member's V1 user key: an upgrade to V2 encryption can't
@@ -407,7 +407,7 @@ impl Organization {
             "selfHost": true,
             "useApi": true,
             "useDisableSMAdsForUsers": true, // Hide Secrets Manager ads
-            "useInviteLinks": false, // Not (yet) supported
+            "useInviteLinks": true,
             "useMyItems": true,
             "useOrganizationDomains": false, // Not supported (Linked to SSO)
             "usePam": false, // Not supported
@@ -722,6 +722,7 @@ impl Organization {
         OrgPolicy::delete_all_by_organization(&self.uuid, conn).await?;
         Group::delete_all_by_organization(&self.uuid, conn).await?;
         OrganizationApiKey::delete_all_by_organization(&self.uuid, conn).await?;
+        OrgInviteLink::delete_all_by_organization(&self.uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(organizations::table.filter(organizations::uuid.eq(self.uuid)))
@@ -820,7 +821,7 @@ impl Membership {
             "useAdminSponsoredFamilies": false,
             "useRiskInsights": false, // Not supported (Not AGPLv3 Licensed)
             "useDisableSMAdsForUsers": true, // Hide Secrets Manager ads
-            "useInviteLinks": false, // Not (yet) supported
+            "useInviteLinks": true,
             "useMyItems": true,
             "useOrganizationDomains": false, // Not supported (Linked to SSO)
             "usePam": false, // Not supported

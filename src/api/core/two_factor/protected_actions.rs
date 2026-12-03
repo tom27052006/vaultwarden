@@ -110,12 +110,20 @@ async fn verify_otp(data: Json<ProtectedActionVerify>, headers: Headers, conn: D
         );
     }
 
-    let user = headers.user;
+    let mut user = headers.user;
     let data: ProtectedActionVerify = data.into_inner();
 
     // Delete the token after one validation attempt
-    // This endpoint only gets called for the vault export, and doesn't need a second attempt
-    validate_protected_action_otp(&data.otp, &user.uuid, true, &conn).await
+    // This endpoint only gets called for the vault export and to verify the email, and doesn't need a second attempt
+    validate_protected_action_otp(&data.otp, &user.uuid, true, &conn).await?;
+
+    // Like upstream, a valid code proves control over the email address it was sent to. Joining an organization
+    // through an invite link relies on this to verify the address of an existing account.
+    if user.verified_at.is_none() {
+        user.verified_at = Some(Utc::now().naive_utc());
+        user.save(&conn).await?;
+    }
+    Ok(())
 }
 
 pub async fn validate_protected_action_otp(

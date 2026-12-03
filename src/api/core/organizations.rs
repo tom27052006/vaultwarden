@@ -22,8 +22,8 @@ use crate::{
         models::{
             Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
             CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
-            Invitation, KeyId, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationApiKey, OrganizationId, TwoFactor, TwoFactorType, User, UserId,
+            Invitation, KeyId, Membership, MembershipId, MembershipStatus, MembershipType, OrgInviteLink, OrgPolicy,
+            OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, TwoFactor, TwoFactorType, User, UserId,
             custom_roles_enabled,
         },
     },
@@ -1590,7 +1590,7 @@ struct BulkConfirmData {
 
 /// Like upstream's `[EncryptedString]` and `[EncryptedStringLength(1000)]`, the name of a My Items collection has to
 /// be an encrypted string: the collection can't be renamed afterwards.
-fn check_default_user_collection_name(name: Option<&str>) -> EmptyResult {
+pub(super) fn check_default_user_collection_name(name: Option<&str>) -> EmptyResult {
     if let Some(name) = name {
         if name.len() > 1000 {
             err!("The field DefaultUserCollectionName exceeds the maximum encrypted value length of 1000 characters.")
@@ -3612,12 +3612,13 @@ async fn get_organization_public_key(org_id: OrganizationId, headers: Headers, c
 
     // Only for members, as `OrgMemberHeaders` checks it, but here, so that the fake org above neither logs a
     // membership error nor authenticates the request twice: a known role, and not revoked (invited members are,
-    // while joining)
+    // while joining). Upstream allows everyone. Users joining through the invite link of the organization need the
+    // key to enroll in account recovery before they are members.
     let is_member = Membership::find_by_user_and_org(&headers.user.uuid, &org_id, &conn).await.is_some_and(|member| {
         MembershipType::from_i32(member.atype).is_some()
             && MembershipStatus::from_i32(member.status).is_some_and(|status| status != MembershipStatus::Revoked)
     });
-    if !is_member {
+    if !is_member && OrgInviteLink::find_by_org(&org_id, &conn).await.is_none() {
         err_code!("You need to be a Member of the Organization to call this endpoint", Status::Unauthorized.code)
     }
     let Some(org) = Organization::find_by_uuid(&org_id, &conn).await else {
@@ -4437,6 +4438,31 @@ mod tests {
                 json!([members[3].to_json_details_for_admin(false, false, &conn).await])
             );
             assert!(get_groups(org.uuid.clone(), directory_headers(&members[4], &conn).await, db.conn()).await.is_ok());
+        });
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn public_key_is_for_members_and_users_joining_through_a_link() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let mut user = User::new(&format!("{}@example.com", crate::util::get_uuid()), None);
+            user.save(&conn).await.unwrap();
+            let headers = async |conn: &DbConn| Headers {
+                host: "http://localhost".into(),
+                device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 1),
+                user: User::find_by_uuid(&user.uuid, conn).await.unwrap(),
+                ip: crate::auth::ClientIp {
+                    ip: "127.0.0.1".parse().unwrap(),
+                },
+            };
+            assert!(get_organization_public_key(org.uuid.clone(), headers(&conn).await, db.conn()).await.is_err());
+            let link = OrgInviteLink::new(org.uuid.clone(), r#"["example.com"]"#.into(), "invite".into(), false);
+            assert!(link.insert(&conn).await.unwrap());
+            assert!(get_organization_public_key(org.uuid.clone(), headers(&conn).await, db.conn()).await.is_ok());
+            assert!(OrgInviteLink::delete_all_by_organization(&org.uuid, &conn).await.unwrap());
+            assert!(get_organization_public_key(org.uuid.clone(), headers(&conn).await, db.conn()).await.is_err());
         });
     }
 }

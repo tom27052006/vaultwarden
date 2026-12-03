@@ -14,6 +14,7 @@ use crate::{
     api::{
         ApiResult, EmptyResult, JsonResult,
         core::{
+            OpenOrgInvite,
             accounts::{PreloginData, RegisterData, prelogin, register},
             log_user_event,
             two_factor::{
@@ -1198,6 +1199,7 @@ struct RegisterVerificationData {
     email: String,
     name: Option<String>,
     // receiveMarketingEmails: bool,
+    open_org_invite: Option<OpenOrgInvite>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1231,14 +1233,28 @@ async fn register_verification_email(
 
     let data = data.into_inner();
 
+    // Like an invitation, an invite link authorizes the registration with an address it allows
+    let open_invite = match &data.open_org_invite {
+        Some(invite) => Some((invite.sealed_data()?, invite.authorizes_signup(&data.email, &conn).await?)),
+        None => None,
+    };
+    // Joining through the link needs a verified address, which this then verifies right away
+    let verify_for_invite = open_invite.is_some() && CONFIG.invite_link_email_verification();
+    if verify_for_invite && !CONFIG.mail_enabled() {
+        err!(
+            "Email verification is required to register through an organization invite link, but email is unavailable."
+        )
+    }
+
     // the registration can only continue if signup is allowed or there exists an invitation
     if !(CONFIG.is_signup_allowed(&data.email)
-        || (!CONFIG.mail_enabled() && Invitation::find_by_mail(&data.email, &conn).await.is_some()))
+        || (!CONFIG.mail_enabled() && Invitation::find_by_mail(&data.email, &conn).await.is_some())
+        || open_invite.is_some_and(|(_, authorizes_signup)| authorizes_signup))
     {
         err!("Registration not allowed or user already exists")
     }
 
-    let should_send_mail = CONFIG.mail_enabled() && CONFIG.signups_verify();
+    let should_send_mail = CONFIG.mail_enabled() && (CONFIG.signups_verify() || verify_for_invite);
 
     let token_claims = auth::generate_register_verify_claims(data.email.clone(), data.name.clone(), should_send_mail);
     let token = auth::encode_jwt(&token_claims);
@@ -1254,7 +1270,8 @@ async fn register_verification_email(
             let sleep_ms: u64 = rng.random_range(900..=1100);
             tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
         } else {
-            mail::send_register_verify_email(&data.email, &token).await?;
+            let sealed_invite = open_invite.map(|(sealed_data, _)| sealed_data);
+            mail::send_register_verify_email(&data.email, &token, sealed_invite).await?;
         }
 
         Ok(RegisterVerificationResponse::NoContent(()))

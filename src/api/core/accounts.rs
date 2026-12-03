@@ -13,7 +13,7 @@ use crate::{
     CONFIG,
     api::{
         AnonymousNotify, ApiResult, EmptyResult, JsonResult, LogOutReason, Notify, PasswordOrOtpData,
-        core::{accept_org_invite, log_user_event, two_factor::email},
+        core::{OpenOrgInvite, accept_org_invite, log_user_event, two_factor::email},
         master_password_policy, push_logout_to_relay, register_push_device, unregister_push_device,
     },
     auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email},
@@ -48,6 +48,7 @@ pub fn routes() -> Vec<rocket::Route> {
         post_keys,
         post_password,
         post_set_password,
+        post_sso_jit_provision_finish_password,
         post_kdf,
         get_key_rotation_data,
         post_rotatekey,
@@ -129,6 +130,7 @@ pub struct RegisterData {
     accept_emergency_access_invite_token: Option<String>,
     #[serde(alias = "token")]
     org_invite_token: Option<String>,
+    open_org_invite: Option<OpenOrgInvite>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -499,7 +501,13 @@ fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult 
     }
     Ok(())
 }
-async fn is_email_2fa_required(member_id: Option<MembershipId>, conn: &DbConn) -> bool {
+/// `open_invite_org` is the organization of the invite link the user registers through, whose 2FA policy applies like
+/// the one of an invitation
+async fn is_email_2fa_required(
+    member_id: Option<MembershipId>,
+    open_invite_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> bool {
     if !CONFIG._enable_email_2fa() {
         return false;
     }
@@ -508,6 +516,11 @@ async fn is_email_2fa_required(member_id: Option<MembershipId>, conn: &DbConn) -
     }
     if let Some(member_id) = member_id {
         return OrgPolicy::is_enabled_for_member(&member_id, OrgPolicyType::TwoFactorAuthentication, conn).await;
+    }
+    if let Some(org_id) = open_invite_org {
+        return OrgPolicy::find_by_org_and_type(org_id, OrgPolicyType::TwoFactorAuthentication, conn)
+            .await
+            .is_some_and(|p| p.enabled);
     }
     false
 }
@@ -580,6 +593,19 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     };
 
+    // Like an invitation, an invite link authorizes the registration with an address it allows. While joining through
+    // the link needs a verified address, only for one which the registration verifies.
+    let invite_authorizes_signup = match &data.open_org_invite {
+        Some(_) if data.email_verification_token.is_none() => {
+            err!("OpenOrgInvite is only valid with an EmailVerificationToken.")
+        }
+        Some(invite) => {
+            invite.authorizes_signup(&email, &conn).await?
+                && (email_verified || !CONFIG.invite_link_email_verification())
+        }
+        None => false,
+    };
+
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
     // This also prevents issues with very long usernames causing to large JWT's. See #2419
     if let Some(ref name) = name
@@ -617,6 +643,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             } else if CONFIG.is_signup_allowed(&email)
                 || (CONFIG.emergency_access_allowed()
                     && EmergencyAccess::find_invited_by_grantee_email(&email, &conn).await.is_some())
+                || invite_authorizes_signup
             {
                 user
             } else {
@@ -630,6 +657,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             if Invitation::take(&email, &conn).await
                 || CONFIG.is_signup_allowed(&email)
                 || pending_emergency_access.is_some()
+                || invite_authorizes_signup
             {
                 User::new(&email, None)
             } else {
@@ -670,10 +698,6 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         } else if let Err(e) = mail::send_welcome(&user.email).await {
             error!("Error sending welcome email: {e:#?}");
         }
-
-        if email_verified && is_email_2fa_required(data.organization_user_id, &conn).await {
-            email::activate_email_2fa(&user, &conn).await.ok();
-        }
     }
 
     // The key pair first, as in a rotation, but its foreign key needs the user: a new one is saved before without a
@@ -685,6 +709,15 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     }
     account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
     user.save(&conn).await?;
+
+    // Once the user is stored, as the user of an invite link or a verified signup is a new one
+    let open_invite_org = data.open_org_invite.as_ref().map(OpenOrgInvite::org_id);
+    if CONFIG.mail_enabled()
+        && email_verified
+        && is_email_2fa_required(data.organization_user_id, open_invite_org, &conn).await
+    {
+        email::activate_email_2fa(&user, &conn).await.ok();
+    }
 
     // accept any open emergency access invitations
     if !CONFIG.mail_enabled() && CONFIG.emergency_access_allowed() {
@@ -728,7 +761,47 @@ fn validate_set_password_shape(body: &Value) -> EmptyResult {
 
 #[post("/accounts/set-password", data = "<data>")]
 async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) -> JsonResult {
+    set_initial_password(data.into_inner(), true, headers, &conn).await?;
+
+    Ok(Json(json!({
+      "object": "set-password",
+    })))
+}
+
+/// Upstream's way to finish an SSO sign-up with a master password, which the clients use in place of `set-password`
+/// while the `pm-34429-invite-link-auto-confirm` feature flag is enabled. It only takes the current shape, with a key
+/// pair. Without `acceptOrganizationInvite`, an invitation to the organization stays pending, so that a user signing
+/// up to join it through its invite link can join through the link afterwards.
+// https://github.com/bitwarden/server/blob/815b2c6ef7aedf88cfd47a6da5363ef85fdb061a/src/Api/Auth/Controllers/SsoJitProvisionFinishController.cs#L38-L61
+#[post("/sso-jit-provision-finish/password", data = "<data>")]
+async fn post_sso_jit_provision_finish_password(data: Json<Value>, headers: Headers, conn: DbConn) -> EmptyResult {
     let data = data.into_inner();
+    let field = |name: &str| data.get(name).filter(|value| !value.is_null());
+    if field("masterPasswordAuthentication").is_none() || field("masterPasswordUnlock").is_none() {
+        err!("The MasterPasswordAuthentication and MasterPasswordUnlock fields are required.")
+    }
+    if field("accountKeys").is_some() == field("keys").is_some() {
+        err!("Must specify exactly one of AccountKeys or Keys.")
+    }
+    if field("orgIdentifier").and_then(Value::as_str).is_none_or(|identifier| identifier.trim().is_empty()) {
+        err!("The OrgIdentifier field is required.")
+    }
+    let Some(accept_organization_invite) = field("acceptOrganizationInvite").and_then(Value::as_bool) else {
+        err!("The AcceptOrganizationInvite field is required.")
+    };
+
+    set_initial_password(data, accept_organization_invite, headers, &conn).await
+}
+
+/// Sets the master password of an account without one, which signed up through SSO. `accept_organization_invite`
+/// accepts the invitation to the organization the client names, and on a server without email, which can't send
+/// invitations, all of the user's.
+async fn set_initial_password(
+    data: Value,
+    accept_organization_invite: bool,
+    headers: Headers,
+    conn: &DbConn,
+) -> EmptyResult {
     validate_set_password_shape(&data)?;
     let Ok(data) = serde_json::from_value::<SetPasswordData>(data) else {
         err_code!("Unexpected SetPasswordData format", Status::UnprocessableEntity.code)
@@ -760,7 +833,7 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
         Some(data.compat.key()),
         false,
         Some(vec![String::from("revision_date")]), // We need to allow revision-date to use the old security_timestamp
-        &conn,
+        conn,
     )
     .await?;
     user.password_hint = password_hint;
@@ -777,34 +850,32 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
         && identifier != crate::sso::FAKE_SSO_IDENTIFIER
         && identifier != crate::api::admin::FAKE_ADMIN_UUID
     {
-        let Some(org) = Organization::find_by_uuid(&identifier.into(), &conn).await else {
+        let Some(org) = Organization::find_by_uuid(&identifier.into(), conn).await else {
             err!("Failed to retrieve the associated organization")
         };
 
-        let Some(membership) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, &conn).await else {
+        let Some(membership) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await else {
             err!("Failed to retrieve the invitation")
         };
 
-        accept_org_invite(&user, membership, None, &conn).await?;
+        if accept_organization_invite {
+            accept_org_invite(&user, membership, None, conn).await?;
+        }
     }
 
     if CONFIG.mail_enabled() {
         mail::send_welcome(&user.email.to_lowercase()).await?;
-    } else {
-        Membership::accept_user_invitations(&user.uuid, &conn).await?;
+    } else if accept_organization_invite {
+        Membership::accept_user_invitations(&user.uuid, conn).await?;
     }
 
-    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
 
     // The key pair first, as in a rotation: if saving the user then fails, the password isn't set either
     if let Some(account_keys) = account_keys {
-        account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
+        account_keys.save_signature_key_pair(&user.uuid, conn).await?;
     }
-    user.save(&conn).await?;
-
-    Ok(Json(json!({
-      "object": "set-password",
-    })))
+    user.save(conn).await
 }
 
 #[get("/accounts/profile")]
@@ -2714,5 +2785,75 @@ mod tests {
         assert_eq!(data.compat.key(), "key");
         assert_eq!(data.compat.kdf().kdf_iterations, 600_000);
         assert!(data.keys.is_some());
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn sso_jit_provision_finish_accepts_the_invitation_only_when_asked() {
+        use crate::{
+            auth::ClientIp,
+            db::{models::MembershipStatus, test_db},
+        };
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let sso_user = async |conn: &DbConn| {
+                let mut user = User::new(&format!("{}@example.com", crate::util::get_uuid()), None);
+                user.save(conn).await.unwrap();
+                let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+                member.status = MembershipStatus::Invited as i32;
+                member.save(conn).await.unwrap();
+                let headers = Headers {
+                    host: "http://localhost".into(),
+                    device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 1),
+                    user: User::find_by_uuid(&user.uuid, conn).await.unwrap(),
+                    ip: ClientIp {
+                        ip: "127.0.0.1".parse().unwrap(),
+                    },
+                };
+                (member, headers)
+            };
+            let body = |email: &str, accept: bool| {
+                let kdf = json!({"kdfType": 0, "iterations": 600_000});
+                json!({
+                    "masterPasswordAuthentication": {
+                        "kdf": kdf, "salt": email, "masterPasswordAuthenticationHash": "hash"
+                    },
+                    "masterPasswordUnlock": {"kdf": kdf, "salt": email, "masterKeyWrappedUserKey": "key"},
+                    "keys": {"publicKey": "public", "encryptedPrivateKey": "private"},
+                    "orgIdentifier": org.uuid,
+                    "acceptOrganizationInvite": accept,
+                })
+            };
+
+            for accept in [false, true] {
+                let (member, headers) = sso_user(&conn).await;
+                let email = headers.user.email.clone();
+                post_sso_jit_provision_finish_password(Json(body(&email, accept)), headers, db.conn()).await.unwrap();
+                let status = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap().status;
+                let expected = if accept {
+                    MembershipStatus::Accepted
+                } else {
+                    MembershipStatus::Invited
+                };
+                assert_eq!(status, expected as i32);
+                assert_ne!(User::find_by_uuid(&member.user_uuid, &conn).await.unwrap().password_hash, Vec::<u8>::new());
+            }
+
+            // Unlike set-password, only the current shape with a key pair, and the organization and decision
+            for (field, value) in [
+                ("acceptOrganizationInvite", Value::Null),
+                ("acceptOrganizationInvite", json!("true")),
+                ("orgIdentifier", Value::Null),
+                ("keys", Value::Null),
+                ("masterPasswordUnlock", Value::Null),
+            ] {
+                let (member, headers) = sso_user(&conn).await;
+                let mut body = body(&headers.user.email, true);
+                body[field] = value;
+                assert!(post_sso_jit_provision_finish_password(Json(body), headers, db.conn()).await.is_err());
+                assert_eq!(User::find_by_uuid(&member.user_uuid, &conn).await.unwrap().password_hash, Vec::<u8>::new());
+            }
+        });
     }
 }
