@@ -62,6 +62,16 @@ impl Device {
         crypto::encode_random_bytes::<64>(&BASE64URL)
     }
 
+    /// The last time this device logged in or refreshed its token, Bitwarden's `LastActivityDate`. The clients
+    /// show it as "Recently active" and sort the device list by it. `updated_at` is set when the device is created,
+    /// on every login and token refresh, and when the device registers a push token, so it serves as the same
+    /// timestamp, as it already does for the admin panel's "Last active".
+    ///
+    /// Ref: <https://github.com/bitwarden/server/blob/main/src/Api/Models/Response/DeviceResponseModel.cs>
+    pub fn last_activity_date(&self) -> String {
+        format_date(&self.updated_at)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.uuid,
@@ -69,6 +79,7 @@ impl Device {
             "type": self.atype,
             "identifier": self.uuid,
             "creationDate": format_date(&self.created_at),
+            "lastActivityDate": self.last_activity_date(),
             "isTrusted": false,
             "object":"device"
         })
@@ -123,6 +134,7 @@ impl DeviceWithAuthRequest {
             "type": self.device.atype,
             "identifier": self.device.uuid,
             "creationDate": format_date(&self.device.created_at),
+            "lastActivityDate": self.device.last_activity_date(),
             "devicePendingAuthRequest": auth_request,
             "isTrusted": false,
             "encryptedPublicKey": null,
@@ -280,6 +292,17 @@ impl Device {
                 .order(devices::updated_at.desc())
                 .first::<Self>(conn)
                 .ok()
+        })
+        .await
+    }
+
+    pub async fn find_last_active_by_all_users(conn: &DbConn) -> Vec<(UserId, Option<NaiveDateTime>)> {
+        conn.run(move |conn| {
+            devices::table
+                .group_by(devices::user_uuid)
+                .select((devices::user_uuid, diesel::dsl::max(devices::updated_at)))
+                .load::<(UserId, Option<NaiveDateTime>)>(conn)
+                .unwrap_or_default()
         })
         .await
     }
