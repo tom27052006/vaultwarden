@@ -1570,6 +1570,7 @@ pub enum PathType {
 // Client (v2026.2.1): https://github.com/bitwarden/clients/blob/f96380c3138291a028bdd2c7a5fee540d5c98ba5/libs/common/src/enums/feature-flag.enum.ts#L12
 // Android (v2026.2.1): https://github.com/bitwarden/android/blob/6902c19c0093fa476bbf74ccaa70c9f14afbb82f/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
 // iOS (v2026.2.1): https://github.com/bitwarden/ios/blob/cdd9ba1770ca2ffc098d02d12cc3208e3a830454/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
+const TEMPORARY_ITEM_SHARING: &str = "pm-34203-temporary-item-sharing";
 pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     // Auth Team
     "pm-5594-safari-account-switching",
@@ -1598,6 +1599,7 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     "content-script-ipc-channel-framework",
     // Tools Team: read by the clients up to 2026.10 and by the Android and iOS apps
     "pm-31885-send-controls",
+    TEMPORARY_ITEM_SHARING,
     // Vault Team
     "pm-32009-new-item-types",
     "pm-20558-migrate-myvault-to-myitems",
@@ -1800,6 +1802,12 @@ impl Config {
     pub fn private_rsa_key(&self) -> String {
         storage::with_extension(&self.rsa_key_filename(), "pem")
     }
+
+    pub fn item_sends_enabled(&self) -> bool {
+        let inner = &self.inner.read().unwrap().config;
+        inner.experimental_client_feature_flags.split(',').any(|flag| flag.trim() == TEMPORARY_ITEM_SHARING)
+    }
+
     pub fn mail_enabled(&self) -> bool {
         let inner = &self.inner.read().unwrap().config;
         inner._enable_smtp && (inner.smtp_host.is_some() || inner.use_sendmail)

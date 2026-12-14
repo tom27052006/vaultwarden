@@ -1,0 +1,4 @@
+-- Keep the id after a cipher is deleted so the Send purge job can log and notify its owner.
+ALTER TABLE sends ADD COLUMN cipher_uuid TEXT;
+ALTER TABLE sends ADD COLUMN policy_disabled BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX idx_sends_cipher_uuid ON sends (cipher_uuid);

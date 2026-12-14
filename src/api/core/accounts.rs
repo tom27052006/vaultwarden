@@ -1490,7 +1490,11 @@ fn validate_rotation_data(
 
     // Check that we're correctly rotating all the user's sends
     let provided_send_ids = data.account_data.sends.iter().filter_map(|s| s.id.as_ref()).collect::<HashSet<&SendId>>();
-    if existing_sends.iter().any(|s| !provided_send_ids.contains(&s.uuid)) {
+    if let Some(missing) = existing_sends.iter().find(|s| !provided_send_ids.contains(&s.uuid)) {
+        // Sync hides Item Sends while sharing is off. Skipping one would leave its key wrapped by the old user key.
+        if !missing.is_visible() {
+            err!("Re-enable Item Sends and sync before rotating the account key. All existing Sends must be included.")
+        }
         err!("All existing sends must be included in the rotation")
     }
 
@@ -1857,7 +1861,11 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
         if let Some(send) = send_data.id.as_ref().and_then(|id| existing_sends.iter_mut().find(|s| &s.uuid == id)) {
             // Like upstream, only the key changes on rotation
             send.akey = send_data.key;
-            send.save(&conn).await?;
+            if send.is_item() {
+                send.save_item_key(&conn).await?;
+            } else {
+                send.save(&conn).await?;
+            }
         }
     }
 

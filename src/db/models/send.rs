@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use chrono::{NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use data_encoding::BASE64URL_NOPAD;
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
@@ -15,13 +15,13 @@ use crate::{
     config::PathType,
     db::{
         DbConn, DbPool,
-        schema::{sends, sends_otp},
+        schema::{ciphers, sends, sends_otp},
     },
     error::MapResult,
     util::{LowerCase, NumberOrString, format_date},
 };
 
-use super::{User, UserId};
+use super::{CipherId, User, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
 #[diesel(table_name = sends)]
@@ -54,6 +54,10 @@ pub struct Send {
 
     pub disabled: bool,
     pub hide_email: bool,
+    pub cipher_uuid: Option<CipherId>,
+    // Keep policy state separate from owner disables. A stale save (including rotation) must never restore it.
+    #[diesel(skip_update)]
+    pub policy_disabled: bool,
 }
 
 #[derive(Copy, Clone, Deserialize_repr, PartialEq, Eq, num_derive::FromPrimitive)]
@@ -61,6 +65,32 @@ pub struct Send {
 pub enum SendType {
     Text = 0,
     File = 1,
+    Item = 2,
+}
+
+/// Only the SDK opens the sealed item. The adjacent metadata is also part of the recipient response.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendItemData {
+    #[serde(default = "default_encryption_version")]
+    pub encryption_version: u8,
+    pub data: String,
+    pub metadata: SendItemMetadata,
+}
+
+fn default_encryption_version() -> u8 {
+    1
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendItemMetadata {
+    pub item_id: CipherId,
+    folder_name: Option<String>,
+    collection_names: Option<Vec<String>>,
+    organization_name: Option<String>,
+    creation_date: Option<DateTime<Utc>>,
+    revision_date: Option<DateTime<Utc>>,
 }
 
 #[derive(Copy, Clone, Deserialize_repr, Eq, PartialEq, num_derive::FromPrimitive)]
@@ -117,7 +147,24 @@ impl Send {
 
             disabled,
             hide_email,
+            cipher_uuid: None,
+            policy_disabled: false,
         }
+    }
+
+    pub fn is_item(&self) -> bool {
+        self.atype == SendType::Item as i32
+    }
+
+    pub fn is_visible(&self) -> bool {
+        !self.is_item() || CONFIG.item_sends_enabled()
+    }
+
+    /// The metadata is authoritative even for rows without a populated index column.
+    pub fn item_id(&self) -> Option<CipherId> {
+        let item = serde_json::from_str::<SendItemData>(&self.data).ok()?;
+        let uuid = Uuid::parse_str(&item.metadata.item_id).ok()?;
+        (!uuid.is_nil()).then(|| CipherId::from(uuid.to_string()))
     }
 
     pub fn set_password(&mut self, password: Option<&str>) {
@@ -167,7 +214,7 @@ impl Send {
             data["size"] = Value::String(size.to_string());
         }
 
-        json!({
+        let mut result = json!({
             "id": self.uuid,
             "accessId": self.access_id(),
             "type": self.atype,
@@ -182,7 +229,7 @@ impl Send {
             "accessCount": self.access_count,
             "password": self.password_hash.as_deref().map(|h| BASE64URL_NOPAD.encode(h)),
             "authType": self.auth_type,
-            "disabled": self.disabled,
+            "disabled": self.disabled || (self.is_item() && self.policy_disabled),
             "hideEmail": self.hide_email,
             "emails": self.emails,
 
@@ -190,7 +237,11 @@ impl Send {
             "expirationDate": self.expiration_date.as_ref().map(format_date),
             "deletionDate": format_date(&self.deletion_date),
             "object": "send",
-        })
+        });
+        if self.is_item() {
+            result["data"] = data;
+        }
+        result
     }
 
     pub async fn to_json_access(&self, conn: &DbConn) -> Value {
@@ -201,7 +252,7 @@ impl Send {
             data["size"] = Value::String(size.to_string());
         }
 
-        json!({
+        let mut result = json!({
             "id": self.access_id(),
             "type": self.atype,
 
@@ -212,7 +263,12 @@ impl Send {
             "expirationDate": self.expiration_date.as_ref().map(format_date),
             "creatorIdentifier": self.creator_identifier(conn).await,
             "object": "send-access",
-        })
+        });
+        if self.is_item() {
+            result["data"] = data;
+            result["authType"] = json!(self.auth_type);
+        }
+        result
     }
 }
 
@@ -243,6 +299,58 @@ impl Send {
         }
     }
 
+    /// Inside the Item write transaction, serialize with policy saves before either reads policy data.
+    pub async fn save_item(&mut self, creating: bool, conn: &DbConn) -> EmptyResult {
+        #[cfg(any(mysql, postgresql))]
+        {
+            use crate::db::schema::users;
+            let owner = &self.user_uuid;
+            db_run! { conn:
+                mysql, postgresql {
+                    users::table.find(owner).select(users::uuid).for_update().first::<UserId>(conn).map(|_| ())
+                }
+                sqlite {
+                    let _ = conn;
+                    Ok(())
+                }
+            }?;
+        }
+        if creating {
+            return self.save(conn).await;
+        }
+
+        // A policy change since the owner loaded the Send must not be overwritten by the edit.
+        let previous = self.revision_date;
+        self.revision_date = Utc::now().naive_utc();
+        let changed = conn
+            .run(|conn| {
+                diesel::update(sends::table.filter(sends::uuid.eq(&self.uuid)))
+                    .filter(sends::policy_disabled.eq(self.policy_disabled))
+                    .filter(sends::revision_date.eq(previous))
+                    .set((&*self, sends::policy_disabled.eq(false)))
+                    .execute(conn)
+            })
+            .await?;
+        if changed == 0 {
+            err_code!("The Send changed. Sync and try again.", 409)
+        }
+        self.policy_disabled = false;
+        self.update_users_revision(conn).await;
+        Ok(())
+    }
+
+    /// Rotation can hold an older snapshot from before the owner disabled a link or changed its recipients.
+    pub async fn save_item_key(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(|conn| {
+            diesel::update(sends::table.filter(sends::uuid.eq(&self.uuid)).filter(sends::user_uuid.eq(&self.user_uuid)))
+                .set((sends::akey.eq(&self.akey), sends::revision_date.eq(Utc::now().naive_utc())))
+                .execute(conn)
+        })
+        .await?;
+        self.update_users_revision(conn).await;
+        Ok(())
+    }
+
     /// Registers an access, incrementing `access_count` only while below `max_access_count`.
     /// Returns false when the limit was already reached. The check and the increment are a single
     /// statement, otherwise concurrent accesses can both pass the check and exceed the limit.
@@ -251,10 +359,15 @@ impl Send {
 
         let revision_date = Utc::now().naive_utc();
         let uuid = self.uuid.clone();
+        let emails = self.emails.as_deref();
         let updated = conn
             .run(move |conn| {
                 diesel::update(sends::table)
                     .filter(sends::uuid.eq(uuid))
+                    // The owner or a policy may have revoked access since the Item was read.
+                    .filter(sends::atype.ne(SendType::Item as i32).or(
+                        sends::disabled.eq(false).and(sends::policy_disabled.eq(false)).and(sends::emails.eq(emails)),
+                    ))
                     .filter(
                         sends::max_access_count
                             .is_null()
@@ -288,6 +401,25 @@ impl Send {
             return false;
         }
         now < self.deletion_date
+    }
+
+    pub async fn item_is_available(&self, conn: &DbConn) -> bool {
+        if !CONFIG.item_sends_enabled() || self.policy_disabled {
+            return false;
+        }
+        // Check at both token issuance and redemption. Trash still contains a cipher, permanent deletion doesn't.
+        let Some(id) = self.item_id() else {
+            return false;
+        };
+        if self.auth_type != SendAuthType::Email as i32 || self.emails.as_deref().is_none_or(str::is_empty) {
+            return false;
+        }
+        conn.run(move |conn| {
+            diesel::select(diesel::dsl::exists(ciphers::table.filter(ciphers::uuid.eq(id))))
+                .get_result::<bool>(conn)
+                .unwrap_or(false)
+        })
+        .await
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
@@ -354,10 +486,21 @@ impl Send {
         Some(total)
     }
 
-    pub async fn find_by_past_deletion_date(conn: &DbConn) -> Vec<Self> {
+    /// Like DeleteSendsJob, include Item Sends whose source was permanently deleted, once per Send.
+    pub async fn find_to_purge(conn: &DbConn) -> Vec<Self> {
         let now = Utc::now().naive_utc();
         conn.run(move |conn| {
-            sends::table.filter(sends::deletion_date.lt(now)).load::<Self>(conn).expect("Error loading sends")
+            sends::table
+                .left_join(ciphers::table.on(sends::cipher_uuid.eq(ciphers::uuid.nullable())))
+                .filter(
+                    sends::deletion_date.lt(now).or(sends::atype
+                        .eq(SendType::Item as i32)
+                        .and(sends::cipher_uuid.is_not_null())
+                        .and(ciphers::uuid.is_null())),
+                )
+                .select(sends::all_columns)
+                .load::<Self>(conn)
+                .expect("Error loading sends")
         })
         .await
     }

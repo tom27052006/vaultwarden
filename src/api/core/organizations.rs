@@ -2792,7 +2792,7 @@ async fn put_policy(
     let policy_becomes_enabled = data.enabled && !policy.enabled;
     policy.enabled = data.enabled;
     policy.data = serde_json::to_string(&policy_data)?;
-    policy.save(&conn).await?;
+    policy.save_with_send_policies(&headers.user.uuid, &conn).await?;
 
     log_event(
         EventType::PolicyUpdated,
@@ -2804,8 +2804,6 @@ async fn put_policy(
         &conn,
     )
     .await;
-
-    OrgPolicy::sync_send_policies(&policy, &conn).await?;
 
     // Like upstream, provision on first enable or re-enable, after the policy has been saved.
     // A subsequent ordinary policy update must not create new My Items collections.

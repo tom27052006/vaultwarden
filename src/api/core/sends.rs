@@ -10,14 +10,17 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType, core::log_send_event},
+    api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType, WS_USERS, core::log_send_event},
     auth::{ClientHeaders, Headers, Host, SendHeaders},
     config::PathType,
     db::{
         DbConn, DbPool,
-        models::{Device, DeviceType, EventType, OrgPolicy, Send, SendAuthType, SendFileId, SendId, SendType, UserId},
+        models::{
+            Cipher, CipherAccessScope, CipherId, Device, DeviceType, EventType, OrgPolicy, Send, SendAuthType,
+            SendFileId, SendId, SendItemData, SendType, UserId,
+        },
     },
-    util::{NumberOrString, save_temp_file},
+    util::{NumberOrString, is_valid_enc_string, save_temp_file},
 };
 
 const SEND_INACCESSIBLE_MSG: &str = "Send does not exist or is no longer available";
@@ -63,9 +66,25 @@ pub async fn purge_sends(pool: DbPool) {
     debug!("Purging sends");
     if let Ok(conn) = pool.get().await {
         // Like upstream's `DeleteSendsJob`, the deletions are logged, as done by the server
-        for send in Send::find_by_past_deletion_date(&conn).await {
+        for send in Send::find_to_purge(&conn).await {
             if send.delete(&conn).await.is_ok() {
-                let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
+                if send.is_item() {
+                    WS_USERS
+                        .send_send_update(
+                            UpdateType::SyncSendDelete,
+                            &send,
+                            std::slice::from_ref(&send.user_uuid),
+                            &ANON_PUSH_DEVICE,
+                            &conn,
+                        )
+                        .await;
+                }
+                let event_type = send_event_type(
+                    &send,
+                    EventType::SendDeletedText,
+                    EventType::SendDeletedFile,
+                    EventType::SendDeletedItem,
+                );
                 log_send_event(event_type, &send, DeviceType::Server as i32, None, &conn).await;
             }
         }
@@ -74,9 +93,10 @@ pub async fn purge_sends(pool: DbPool) {
     }
 }
 
-/// The event type upstream logs for a change of this Send: `text` for a text Send, `file` for a file Send.
-fn send_event_type(send: &Send, text: EventType, file: EventType) -> EventType {
-    if send.atype == SendType::File as i32 {
+fn send_event_type(send: &Send, text: EventType, file: EventType, item: EventType) -> EventType {
+    if send.is_item() {
+        item
+    } else if send.atype == SendType::File as i32 {
         file
     } else {
         text
@@ -90,23 +110,25 @@ fn send_created_event_type(send: &Send) -> EventType {
             send,
             EventType::SendCreatedTextWithEmailVerification,
             EventType::SendCreatedFileWithEmailVerification,
+            EventType::SendCreatedItem,
         )
     } else if send.password_hash.is_some() {
         send_event_type(
             send,
             EventType::SendCreatedTextWithPasswordProtection,
             EventType::SendCreatedFileWithPasswordProtection,
+            EventType::SendCreatedItem,
         )
     } else {
-        send_event_type(send, EventType::SendCreatedText, EventType::SendCreatedFile)
+        send_event_type(send, EventType::SendCreatedText, EventType::SendCreatedFile, EventType::SendCreatedItem)
     }
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct SendData {
     r#type: SendType,
-    auth_type: SendAuthType,
+    auth_type: Option<SendAuthType>,
     pub key: String,
     password: Option<String>,
     max_access_count: Option<NumberOrString>,
@@ -117,14 +139,129 @@ pub struct SendData {
     emails: Option<String>,
 
     // Data field
-    name: String,
+    name: Option<String>,
     notes: Option<String>,
     text: Option<Value>,
     file: Option<Value>,
+    data: Option<Value>,
     file_length: Option<NumberOrString>,
 
     // Used for key rotations
     pub id: Option<SendId>,
+}
+
+// Keep these fields required for text and file Sends, including in account rotation requests.
+impl<'de> serde::Deserialize<'de> for SendData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = Self::deserialize(deserializer)?;
+        if data.r#type != SendType::Item {
+            if data.auth_type.is_none() {
+                return Err(serde::de::Error::missing_field("authType"));
+            }
+            if data.name.is_none() {
+                return Err(serde::de::Error::missing_field("name"));
+            }
+        }
+        Ok(data)
+    }
+}
+
+impl SendData {
+    /// Keep the SDK's encrypted snapshot. Recheck permissions only for a new or changed source.
+    async fn prepare_item(&mut self, user_id: &UserId, stored: Option<&Send>, conn: &DbConn) -> ApiResult<CipherId> {
+        if !CONFIG.item_sends_enabled() {
+            err!("Item type Sends are not yet enabled")
+        }
+        if self.auth_type.is_some_and(|auth| auth != SendAuthType::Email) || self.password.is_some() {
+            err!("Item-type Sends require email verification")
+        }
+        // SDK edits that preserve authentication omit the recipient list.
+        let emails = self.emails.as_deref().or_else(|| stored.and_then(|s| s.emails.as_deref())).unwrap_or_default();
+        if emails.encode_utf16().count() > 4000 {
+            err!("The Emails field must not exceed 4,000 characters.")
+        }
+        let emails = emails.split(',').map(str::trim).filter(|e| !e.is_empty()).collect::<Vec<_>>().join(",");
+        if emails.is_empty() {
+            err!("Email verification requires at least one recipient.")
+        }
+        if emails.starts_with("P|") {
+            err!("The Emails field contains an invalid character sequence.")
+        }
+        if emails.encode_utf16().count() > 2500 {
+            err!("The total number of characters in the Emails field must not exceed 2,500 characters.")
+        }
+        self.emails = Some(emails);
+
+        let cutoff = Utc::now() + TimeDelta::minutes(1);
+        if self.expiration_date.is_some_and(|date| date <= cutoff) {
+            if stored.is_none() {
+                err!("You cannot create a Send that is already expired. Adjust the expiration date and try again.")
+            }
+            err!(
+                "You cannot have a Send with an expiration date in the past. Adjust the expiration date and try again."
+            )
+        }
+        if self.deletion_date <= cutoff {
+            err!("You cannot have a Send with a deletion date in the past. Adjust the deletion date and try again.")
+        }
+        if self.expiration_date.is_some_and(|date| date > self.deletion_date) {
+            err!(
+                "You cannot have a Send with an expiration date greater than the deletion date. Adjust the expiration date and try again."
+            )
+        }
+        if let Some(max) = &self.max_access_count
+            && max.into_i32()? < 1
+        {
+            err!("The field MaxAccessCount must be between 1 and 2147483647.")
+        }
+        for value in [Some(&self.key), self.name.as_ref(), self.notes.as_ref()].into_iter().flatten() {
+            if value.len() > 1000 || !is_valid_enc_string(value) {
+                err!("Invalid encrypted Send field.")
+            }
+        }
+
+        let Some(data) = self.data.take() else {
+            err!("Data is required for item sends.")
+        };
+        let Ok(mut item) = serde_json::from_value::<SendItemData>(data) else {
+            err!("Invalid item Send data or metadata.")
+        };
+        if item.encryption_version != 1 || item.data.is_empty() || item.data.encode_utf16().count() > 500_000 {
+            err!("Invalid item Send data.")
+        }
+        let Some(id) = uuid::Uuid::parse_str(&item.metadata.item_id).ok().filter(|id| !id.is_nil()) else {
+            err!("Item not found.")
+        };
+        let id = CipherId::from(id.to_string());
+        if stored.and_then(Send::item_id).as_ref() != Some(&id) {
+            validate_shared_item(&id, user_id, conn).await?;
+        }
+        item.metadata.item_id = id.clone();
+        self.data = Some(serde_json::to_value(item)?);
+        Ok(id)
+    }
+}
+
+async fn validate_shared_item(id: &CipherId, user_id: &UserId, conn: &DbConn) -> EmptyResult {
+    let Some(cipher) = Cipher::find_by_uuid(id, conn).await else {
+        err!("Item not found.")
+    };
+    // CipherDetails.Edit and ViewPassword must both be true on the effective vault assignment.
+    let can_share = cipher.is_owned_by_user(user_id)
+        || (cipher.organization_uuid.is_some()
+            && matches!(
+                cipher.get_access_restrictions(user_id, CipherAccessScope::User, None, conn).await,
+                Some((false, false, _))
+            ));
+    // SSH keys (type 5), trashed items and items archived by the sender cannot be shared.
+    if !can_share
+        || cipher.atype == 5
+        || cipher.deleted_at.is_some()
+        || cipher.get_archived_at(user_id, conn).await.is_some()
+    {
+        err!("Item not found.")
+    }
+    Ok(())
 }
 
 /// Enforces the Send policies (`Send controls` and the legacy `Disable Send` and `Send Options` it
@@ -137,6 +274,20 @@ async fn enforce_send_policy(send: &Send, headers: &Headers, conn: &DbConn) -> E
         err!("Due to an Enterprise Policy, you are only able to delete an existing Send.")
     }
     OrgPolicy::check_send(&headers.user.uuid, send, conn).await
+}
+
+async fn save_send(send: &mut Send, creating: bool, headers: &Headers, conn: &DbConn) -> EmptyResult {
+    if !send.is_item() {
+        enforce_send_policy(send, headers, conn).await?;
+        return send.save(conn).await;
+    }
+
+    // Write first to acquire SQLite's writer lock. A policy rejection rolls back the entire Item change.
+    conn.transaction(async || {
+        send.save_item(creating, conn).await?;
+        enforce_send_policy(send, headers, conn).await
+    })
+    .await
 }
 
 /// Stores a text Send that is already encrypted, as [`create_send`] does, for the test seeder (`unsafe_test_mode`).
@@ -160,6 +311,7 @@ fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
     let data_val = match data.r#type {
         SendType::Text => data.text,
         SendType::File => data.file,
+        SendType::Item => data.data,
     };
 
     let data_str = if let Some(mut d) = data_val {
@@ -186,9 +338,9 @@ fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
 
     let mut send = Send::new(
         data.r#type,
-        data.auth_type,
+        data.auth_type.unwrap_or(SendAuthType::Email),
         user_id,
-        data.name,
+        data.name.unwrap_or_default(),
         data.notes,
         data_str,
         data.key,
@@ -208,7 +360,7 @@ fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
 #[get("/sends")]
 async fn get_sends(headers: Headers, conn: DbConn) -> Json<Value> {
     let sends = Send::find_by_user(&headers.user.uuid, &conn);
-    let sends_json: Vec<Value> = sends.await.iter().map(Send::to_json).collect();
+    let sends_json: Vec<Value> = sends.await.iter().filter(|s| s.is_visible()).map(Send::to_json).collect();
 
     Json(json!({
       "data": sends_json,
@@ -219,7 +371,9 @@ async fn get_sends(headers: Headers, conn: DbConn) -> Json<Value> {
 
 #[get("/sends/<send_id>")]
 async fn get_send(send_id: SendId, headers: Headers, conn: DbConn) -> JsonResult {
-    if let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await {
+    if let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await
+        && send.is_visible()
+    {
         Ok(Json(send.to_json()))
     } else {
         err_code!("Resource not found.", "Invalid send uuid or does not belong to user", 404)
@@ -228,15 +382,20 @@ async fn get_send(send_id: SendId, headers: Headers, conn: DbConn) -> JsonResult
 
 #[post("/sends", data = "<data>")]
 async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    let data: SendData = data.into_inner();
+    let mut data: SendData = data.into_inner();
 
     if data.r#type == SendType::File {
         err!("File sends should use /api/sends/file/v2")
     }
 
+    let cipher_uuid = if data.r#type == SendType::Item {
+        Some(data.prepare_item(&headers.user.uuid, None, &conn).await?)
+    } else {
+        None
+    };
     let mut send = create_send(data, headers.user.uuid.clone())?;
-    enforce_send_policy(&send, &headers, &conn).await?;
-    send.save(&conn).await?;
+    send.cipher_uuid = cipher_uuid;
+    save_send(&mut send, true, &headers, &conn).await?;
     nt.send_send_update(
         UpdateType::SyncSendCreate,
         &send,
@@ -418,12 +577,35 @@ async fn post_access(headers: SendHeaders, client: ClientHeaders, conn: DbConn, 
     if !send.is_accessible() {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     }
+    if send.is_item() {
+        let Some(email) = headers.verified_email.as_deref() else {
+            err_code!(SEND_INACCESSIBLE_MSG, 404)
+        };
+        if !send.emails.as_deref().is_some_and(|list| list.split(',').any(|e| e == email))
+            || !send.item_is_available(&conn).await
+        {
+            err_code!(SEND_INACCESSIBLE_MSG, 404)
+        }
+    }
     // Files are incremented and logged during the download, like upstream
-    if send.atype == SendType::Text as i32 {
+    if send.atype == SendType::Text as i32 || send.is_item() {
         if !send.register_access(&conn).await? {
             err_code!(SEND_INACCESSIBLE_MSG, 404)
         }
-        log_send_event(EventType::SendAccessedText, &send, client.device_type, Some(&client.ip.ip), &conn).await;
+        let event = if send.is_item() {
+            EventType::SendAccessedItem
+        } else {
+            EventType::SendAccessedText
+        };
+        super::events::log_send_event_with_recipient(
+            event,
+            &send,
+            client.device_type,
+            Some(&client.ip.ip),
+            headers.verified_email.as_deref(),
+            &conn,
+        )
+        .await;
     }
     process_access(send, conn, nt).await
 }
@@ -537,7 +719,8 @@ async fn put_send(send_id: SendId, data: Json<SendData>, headers: Headers, conn:
     };
 
     update_send_from_data(&mut send, data, &headers, &conn, &nt, UpdateType::SyncSendUpdate).await?;
-    let event_type = send_event_type(&send, EventType::SendEditedText, EventType::SendEditedFile);
+    let event_type =
+        send_event_type(&send, EventType::SendEditedText, EventType::SendEditedFile, EventType::SendEditedItem);
     log_send_event(event_type, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(Json(send.to_json()))
@@ -545,7 +728,7 @@ async fn put_send(send_id: SendId, data: Json<SendData>, headers: Headers, conn:
 
 async fn update_send_from_data(
     send: &mut Send,
-    data: SendData,
+    mut data: SendData,
     headers: &Headers,
     conn: &DbConn,
     nt: &Notify<'_>,
@@ -565,8 +748,7 @@ async fn update_send_from_data(
         );
     }
 
-    // When updating a file Send, we receive nulls in the File field, as it's immutable,
-    // so we only need to update the data field in the Text case
+    // The file metadata is immutable and may be absent from an edit.
     if data.r#type == SendType::Text {
         let data_str = if let Some(mut d) = data.text {
             d.as_object_mut().and_then(|d| d.remove("response"));
@@ -575,9 +757,12 @@ async fn update_send_from_data(
             err!("Send data not provided");
         };
         send.data = data_str;
+    } else if send.is_item() {
+        send.cipher_uuid = Some(data.prepare_item(&headers.user.uuid, Some(send), conn).await?);
+        send.data = serde_json::to_string(&data.data)?;
     }
 
-    send.name = data.name;
+    send.name = data.name.unwrap_or_default();
     send.akey = data.key;
     send.deletion_date = data.deletion_date.naive_utc();
     send.notes = data.notes;
@@ -586,8 +771,9 @@ async fn update_send_from_data(
     send.hide_email = data.hide_email.unwrap_or(false);
     send.disabled = data.disabled;
 
-    send.auth_type = data.auth_type as i32;
-    match data.auth_type {
+    let auth_type = data.auth_type.unwrap_or(SendAuthType::Email);
+    send.auth_type = auth_type as i32;
+    match auth_type {
         SendAuthType::Email => {
             send.emails = data.emails.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
             send.set_password(None);
@@ -608,8 +794,7 @@ async fn update_send_from_data(
         }
     }
 
-    enforce_send_policy(send, headers, conn).await?;
-    send.save(conn).await?;
+    save_send(send, false, headers, conn).await?;
     if ut != UpdateType::None {
         nt.send_send_update(ut, send, &send.update_users_revision(conn).await, &headers.device, conn).await;
     }
@@ -631,7 +816,8 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
         &conn,
     )
     .await;
-    let event_type = send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile);
+    let event_type =
+        send_event_type(&send, EventType::SendDeletedText, EventType::SendDeletedFile, EventType::SendDeletedItem);
     log_send_event(event_type, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(())
@@ -643,6 +829,9 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
         err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 
+    if send.is_item() {
+        err!("Item-type Sends require email verification")
+    }
     send.set_password(None);
     send.emails = None;
     send.auth_type = SendAuthType::None as i32;
@@ -656,7 +845,8 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
         &conn,
     )
     .await;
-    let event_type = send_event_type(&send, EventType::SendEditedText, EventType::SendEditedFile);
+    let event_type =
+        send_event_type(&send, EventType::SendEditedText, EventType::SendEditedFile, EventType::SendEditedItem);
     log_send_event(event_type, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(Json(send.to_json()))

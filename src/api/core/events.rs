@@ -12,7 +12,7 @@ use crate::{
         DbConn, DbPool,
         models::{
             Cipher, CipherAccessScope, CipherId, CustomPermission, Event, EventType, Membership, MembershipId,
-            MembershipType, OrganizationId, Send, SendId, UserId,
+            MembershipType, OrganizationId, Send, SendId, User, UserId,
         },
     },
     error::MapResult,
@@ -403,15 +403,30 @@ async fn log_event_impl(
 /// owner is a confirmed member of. `ip` is `None` when no request caused it, like the purge of expired Sends.
 /// Upstream: https://github.com/bitwarden/server/blob/9c109b6b4/src/Core/Dirt/Services/Implementations/EventService.cs#L714
 pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32, ip: Option<&IpAddr>, conn: &DbConn) {
+    log_send_event_with_recipient(event_type, send, device_type, ip, None, conn).await;
+}
+
+pub(super) async fn log_send_event_with_recipient(
+    event_type: EventType,
+    send: &Send,
+    device_type: i32,
+    ip: Option<&IpAddr>,
+    verified_email: Option<&str>,
+    conn: &DbConn,
+) {
     let owner = &send.user_uuid;
     if !CONFIG.org_events_enabled() {
         return;
     }
-    // Whoever accesses a Send is not known, so the organizations don't get an acting user for it, unlike for the
-    // owner's own changes. Upstream does credit the owner on the event without an organization.
-    let org_act_user = match event_type {
-        EventType::SendAccessedText | EventType::SendAccessedFile => None,
-        _ => Some(owner.clone()),
+    // Like SendEventClassifier, only identify a verified recipient in organizations they also belong to.
+    let access =
+        matches!(event_type, EventType::SendAccessedText | EventType::SendAccessedFile | EventType::SendAccessedItem);
+    let recipient_orgs = if let Some(email) = verified_email
+        && let Some(user) = User::find_by_mail(email, conn).await
+    {
+        Membership::find_confirmed_by_user(&user.uuid, conn).await
+    } else {
+        Vec::new()
     };
     let new_event = |org_uuid: Option<OrganizationId>, act_user_uuid: Option<UserId>| {
         let mut event = Event::new(event_type as i32, None);
@@ -428,7 +443,12 @@ pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32
     let mut events: Vec<Event> = Vec::with_capacity(memberships.len() + 1); // An event per org and one without an org
     events.push(new_event(None, Some(owner.clone())));
     for membership in memberships {
-        events.push(new_event(Some(membership.org_uuid), org_act_user.clone()));
+        let actor = if access {
+            recipient_orgs.iter().find(|m| m.org_uuid == membership.org_uuid).map(|m| m.user_uuid.clone())
+        } else {
+            Some(owner.clone())
+        };
+        events.push(new_event(Some(membership.org_uuid), actor));
     }
 
     Event::save_user_event(events, conn).await.unwrap_or(());

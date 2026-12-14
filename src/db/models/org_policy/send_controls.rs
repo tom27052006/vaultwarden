@@ -4,7 +4,7 @@
 //!
 //! https://github.com/bitwarden/server/tree/04a4d7548b07d18ab7327ddaae81a05fd893a820/src/Core/AdminConsole/OrganizationFeatures/Policies
 
-use chrono::TimeDelta;
+use chrono::{TimeDelta, Utc};
 use diesel::prelude::*;
 use email_address::EmailAddress;
 use num_traits::FromPrimitive;
@@ -18,8 +18,8 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn,
-        models::{MembershipStatus, MembershipType, OrganizationId, Send, SendType, UserId},
-        schema::{org_policies, users_organizations},
+        models::{Event, EventType, MembershipStatus, MembershipType, OrganizationId, Send, SendId, SendType, UserId},
+        schema::{org_policies, sends, users_organizations},
     },
     http_client::get_valid_host,
 };
@@ -68,12 +68,10 @@ impl SendControlsPolicyData {
         if data.deletion_hours.is_some_and(|hours| hours < 1) {
             err!("The maximum lifetime of a Send has to be at least one hour")
         }
-        // Current clients may also list Item Sends (2), which can not be created here.
         if let Some(types) = &data.allowed_send_types
-            && (types.iter().any(|t| !(0..=2).contains(t))
-                || !types.iter().any(|t| *t == SendType::Text as i32 || *t == SendType::File as i32))
+            && (types.is_empty() || types.iter().any(|t| SendType::from_i32(*t).is_none()))
         {
-            err!("The allowed Send types have to include Text or File")
+            err!("The allowed Send types have to include Text, File or Item")
         }
         Ok(data)
     }
@@ -130,6 +128,7 @@ impl SendControlsPolicyData {
                 .map(|t| match *t {
                     0 => "Text",
                     1 => "File",
+                    2 => "Item",
                     _ => "Unknown",
                 })
                 .collect();
@@ -303,15 +302,40 @@ impl OrgPolicy {
         }
     }
 
-    /// Keeps Send controls and the legacy Send policies in sync after one of them was saved.
-    pub async fn sync_send_policies(saved: &Self, conn: &DbConn) -> EmptyResult {
-        if !SEND_POLICIES.contains(&saved.atype) {
-            return Ok(());
+    /// Publish Send policy changes, their mirrors and the affected Item Sends together.
+    pub async fn save_with_send_policies(&mut self, actor: &UserId, conn: &DbConn) -> EmptyResult {
+        if !SEND_POLICIES.contains(&self.atype) {
+            return self.save(conn).await;
         }
-        for mut policy in mirror_send_policies(saved, &Self::find_by_org(&saved.org_uuid, conn).await)? {
-            policy.save(conn).await?;
-        }
-        Ok(())
+        conn.transaction(async || {
+            // Lock the same owners as Item writes, including members with no Sends yet.
+            // SQLite serializes writers from the first save below.
+            #[cfg(any(mysql, postgresql))]
+            {
+                use crate::db::schema::users;
+                let org = &self.org_uuid;
+                db_run! { conn:
+                    mysql, postgresql {
+                        users::table.inner_join(users_organizations::table)
+                            .filter(users_organizations::org_uuid.eq(org))
+                            .select(users::uuid).order(users::uuid).for_update()
+                            .load::<UserId>(conn).map(|_| ())
+                    }
+                    sqlite {
+                        let _ = conn;
+                        Ok(())
+                    }
+                }?;
+            }
+            self.save(conn).await?;
+            let mut mirrored = mirror_send_policies(self, &Self::find_by_org(&self.org_uuid, conn).await)?;
+            for policy in &mut mirrored {
+                policy.save(conn).await?;
+            }
+            let controls = mirrored.iter().find(|p| p.has_type(OrgPolicyType::SendControls)).unwrap_or(self);
+            controls.apply_item_send_policy(actor, conn).await
+        })
+        .await
     }
 
     /// Upstream's `PolicyQuery`: until Send controls is saved, it is derived from the legacy policies, so the
@@ -329,6 +353,76 @@ impl OrgPolicy {
             disable_send || disable_hide_email,
             json!(data).to_string(),
         )
+    }
+
+    /// Reevaluate existing Item Sends when Send Controls change (SendControlsSyncPolicyEvent).
+    async fn apply_item_send_policy(&self, actor: &UserId, conn: &DbConn) -> EmptyResult {
+        let controls = self.send_controls_data();
+        // Bound the number of encrypted snapshots held in memory, as in the upstream batches.
+        let mut after = SendId::from(String::new());
+        loop {
+            let items = conn
+                .run(|conn| {
+                    sends::table
+                        .inner_join(users_organizations::table.on(users_organizations::user_uuid.eq(sends::user_uuid)))
+                        .filter(sends::atype.eq(SendType::Item as i32))
+                        .filter(sends::disabled.eq(false))
+                        .filter(users_organizations::org_uuid.eq(&self.org_uuid))
+                        .filter(
+                            users_organizations::status
+                                .eq_any([MembershipStatus::Accepted as i32, MembershipStatus::Confirmed as i32]),
+                        )
+                        .filter(sends::uuid.gt(&after))
+                        .order(sends::uuid)
+                        .limit(50)
+                        .select((sends::all_columns, users_organizations::atype))
+                        .load::<(Send, i32)>(conn)
+                })
+                .await?;
+
+            let Some((last, _)) = items.last() else {
+                return Ok(());
+            };
+            after = last.uuid.clone();
+            for (send, role) in items {
+                let disabled = self.enabled && controls.check_send(&send, controls.allowed_domains.as_slice()).is_err();
+                let exempt = role == MembershipType::Owner as i32 || role == MembershipType::Admin as i32;
+                if disabled == send.policy_disabled || (disabled && exempt) {
+                    continue;
+                }
+                if !disabled && Self::check_send(&send.user_uuid, &send, conn).await.is_err() {
+                    // A different organization can still block this link.
+                    continue;
+                }
+
+                let changed = conn
+                    .run(|conn| {
+                        diesel::update(sends::table.filter(sends::uuid.eq(&send.uuid)))
+                            .filter(sends::disabled.eq(false))
+                            .filter(sends::policy_disabled.eq(send.policy_disabled))
+                            .set((sends::policy_disabled.eq(disabled), sends::revision_date.eq(Utc::now().naive_utc())))
+                            .execute(conn)
+                    })
+                    .await?;
+                if changed == 0 {
+                    continue;
+                }
+                send.update_users_revision(conn).await;
+                if CONFIG.org_events_enabled() {
+                    let kind = if disabled {
+                        EventType::SendPolicyDisabled
+                    } else {
+                        EventType::SendPolicyEnabled
+                    };
+                    let mut event = Event::new(kind as i32, None);
+                    event.user_uuid = Some(send.user_uuid);
+                    event.org_uuid = Some(self.org_uuid.clone());
+                    event.act_user_uuid = Some(actor.clone());
+                    event.send_uuid = Some(send.uuid);
+                    event.save(conn).await?;
+                }
+            }
+        }
     }
 
     /// Enforces the Send policies of every organization in which the user is an accepted or confirmed
@@ -361,6 +455,11 @@ impl OrgPolicy {
                 Some(OrgPolicyType::SendOptions) => controls.disable_hide_email |= hide_email_disabled(&policy),
                 _ => {
                     let mut data = policy.send_controls_data();
+                    // Like ShareLinkService, require every policy to allow sharing by email.
+                    if send.is_item() {
+                        data.check_send(send, data.allowed_domains.as_slice())?;
+                        continue;
+                    }
                     // Keep the domain lists independent: every applicable organization must allow each recipient.
                     if data.who_can_access == Some(ACCESS_SPECIFIC_PEOPLE)
                         && let Some(domains) = data.allowed_domains.take()

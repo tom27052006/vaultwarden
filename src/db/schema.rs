@@ -159,6 +159,8 @@ table! {
         deletion_date -> Timestamp,
         disabled -> Bool,
         hide_email -> Bool,
+        cipher_uuid -> Nullable<Text>,
+        policy_disabled -> Bool,
     }
 }
 

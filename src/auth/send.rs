@@ -28,7 +28,10 @@ fn generate_send_access_claims(send_id: &SendId) -> BasicJwtClaims {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SendTokens {
+    #[serde(flatten)]
     pub access_claims: BasicJwtClaims,
+    #[serde(rename = "send_email", skip_serializing_if = "Option::is_none")]
+    verified_email: Option<String>,
 }
 
 impl SendTokens {
@@ -40,8 +43,13 @@ impl SendTokens {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
+        let token = if self.verified_email.is_some() {
+            auth::encode_jwt(self)
+        } else {
+            self.access_claims.token()
+        };
         json!({
-            "access_token": self.access_claims.token(),
+            "access_token": token,
             "expires_in": self.access_claims.expires_in(),
             "token_type": "Bearer",
             "scope": "api.send.access",
@@ -94,7 +102,7 @@ impl SendTokens {
             return Self::invalid_error(&format!("Send {send_id}, max access reached"), "send_id_invalid", true);
         }
 
-        if !send.is_accessible() {
+        if !send.is_accessible() || (send.is_item() && !send.item_is_available(conn).await) {
             return Self::invalid_error(&format!("Send {send_id}, not accessible"), "send_id_invalid", true);
         }
 
@@ -115,6 +123,7 @@ impl SendTokens {
             );
         }
 
+        let mut verified_email = None;
         if let Some(mut split) = send.emails.as_ref().map(|s| s.split(',')) {
             let now = Utc::now().naive_utc();
             match email.map(|e| e.trim().to_lowercase()) {
@@ -123,6 +132,9 @@ impl SendTokens {
                         if let Some(db_otp) = o_otp {
                             if crypto::ct_eq(&code, &db_otp.code) && now < db_otp.expiration_date {
                                 db_otp.delete(conn).await?;
+                                if send.is_item() {
+                                    verified_email = Some(e);
+                                }
                             } else {
                                 return Self::expected_error("Email OTP required", "email_and_otp_required");
                             }
@@ -168,12 +180,14 @@ impl SendTokens {
 
         Ok(Self {
             access_claims: generate_send_access_claims(&send_id),
+            verified_email,
         })
     }
 }
 
 pub struct SendHeaders {
     pub send_id: SendId,
+    pub verified_email: Option<String>,
 }
 
 #[rocket::async_trait]
@@ -195,12 +209,13 @@ impl<'r> FromRequest<'r> for SendHeaders {
         };
 
         // Check JWT token is valid and get send_id
-        let Ok(claims) = auth::decode_send(access_token) else {
+        let Ok(claims) = auth::decode_jwt::<SendTokens>(access_token, auth::JWT_SEND_ISSUER.to_string()) else {
             err_handler!("Invalid claim")
         };
 
         Outcome::Success(Self {
-            send_id: claims.sub.into(),
+            send_id: claims.access_claims.sub.into(),
+            verified_email: claims.verified_email,
         })
     }
 }
