@@ -924,6 +924,8 @@ make_config! {
         sso_auth_only_not_session:      bool,   true,   def,    false;
         /// Trusted Device Encryption (TDE) for SSO |> When enabled, SSO token responses include `TrustedDeviceOption` per Bitwarden Identity (`UserDecryptionOptions`). Requires clients that support TDE. See: https://bitwarden.com/help/sso-decryption-options/
         sso_trusted_device_encryption:  bool,   true,   def,    false;
+        /// Trusted Device Encryption without a master password |> UUID of the organization whose members don't need a master password. Its Owners and Admins can approve their devices and recover their accounts, so its account recovery policy has to be on, with automatic enrollment. All other new users still set a master password.
+        sso_trusted_device_organization: String, true,  option;
         /// Client cache for discovery endpoint. |> Duration in seconds (0 to disable). More details: https://github.com/dani-garcia/vaultwarden/wiki/Enabling-SSO-support-using-OpenId-Connect#client-cache
         sso_client_cache_expiration:    u32,    true,   def,    0;
         /// Log all tokens |> `LOG_LEVEL=debug` or `LOG_LEVEL=info,vaultwarden::sso=debug` is required
@@ -1593,6 +1595,7 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     "macos-native-credential-sync",           // Desktop(2025.1.0-)
     "enable-account-encryption-v2-jit-password-registration", // Clients(2026.1.0-2026.11.1), Mobile(2026.5.0-)
     "pm-27278-v2-password-registration",      // Clients(2026.6.4-2026.11.1), Mobile(2026.5.0-)
+    "pm-27279-v2-registration-tde-jit",       // Clients(2026.1.0-2026.11.1), Android(2026.4.1-), iOS(2026.6.0-)
     "p384-passkeys",                          // Clients(2026.11.1-), Mobile(2026.12.0-)
     // Mobile Team
     "pm-34171-card-scanner", // Mobile(2026.4.1-)
@@ -1804,6 +1807,13 @@ impl Config {
     pub fn private_rsa_key(&self) -> String {
         storage::with_extension(&self.rsa_key_filename(), "pem")
     }
+    /// The organization that Bitwarden's SSO organization stands for with trusted devices: only its members can do
+    /// without a master password. Any user can create an organization and invite others, so the operator names it.
+    pub fn trusted_device_organization(&self) -> Option<String> {
+        self.sso_trusted_device_organization()
+            .filter(|_| self.sso_enabled() && self.sso_trusted_device_encryption())
+            .map(|org_id| org_id.trim().to_lowercase())
+    }
     pub fn mail_enabled(&self) -> bool {
         let inner = &self.inner.read().unwrap().config;
         inner._enable_smtp && (inner.smtp_host.is_some() || inner.use_sendmail)
@@ -1925,6 +1935,7 @@ where
     reg!("email/change_email_invited", ".html");
     reg!("email/change_email", ".html");
     reg!("email/delete_account", ".html");
+    reg!("email/device_approval_requested", ".html");
     reg!("email/emergency_access_invite_accepted", ".html");
     reg!("email/emergency_access_invite_confirmed", ".html");
     reg!("email/emergency_access_recovery_approved", ".html");
@@ -1948,6 +1959,7 @@ where
     reg!("email/sends_otp", ".html");
     reg!("email/smtp_test", ".html");
     reg!("email/sso_change_email", ".html");
+    reg!("email/trusted_device_admin_approval", ".html");
     reg!("email/twofactor_email", ".html");
     reg!("email/verify_email", ".html");
     reg!("email/welcome_must_verify", ".html");

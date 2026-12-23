@@ -23,7 +23,7 @@ use rocket::{Catcher, Route, serde::json::Json, serde::json::Value};
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, Notify, UpdateType},
+    api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
     auth::Headers,
     db::{
         DbConn,
@@ -132,7 +132,7 @@ async fn post_settings_domains(
     user.excluded_globals = to_string(&excluded_globals).unwrap_or_else(|_| "[]".to_owned());
     user.equivalent_domains = to_string(&equivalent_domains).unwrap_or_else(|_| "[]".to_owned());
 
-    user.save(&conn).await?;
+    user.save_settings(&conn).await?;
 
     nt.send_user_update(UpdateType::SyncSettings, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
@@ -268,10 +268,21 @@ fn api_not_found() -> Json<Value> {
 
 async fn accept_org_invite(
     user: &User,
-    mut member: Membership,
+    member: Membership,
     reset_password_key: Option<String>,
     conn: &DbConn,
 ) -> EmptyResult {
+    let member = save_org_invite_acceptance(member, reset_password_key, conn).await?;
+    send_org_invite_accepted(user, member, conn).await;
+    Ok(())
+}
+
+/// Accepts the invitation, but doesn't tell the inviter, for `conn.transaction()`.
+async fn save_org_invite_acceptance(
+    mut member: Membership,
+    reset_password_key: Option<String>,
+    conn: &DbConn,
+) -> ApiResult<Membership> {
     if member.status != MembershipStatus::Invited as i32 {
         err!("User already accepted the invitation");
     }
@@ -281,16 +292,25 @@ async fn accept_org_invite(
 
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
 
-    member.save(conn).await?;
-
-    if CONFIG.mail_enabled() {
-        let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await else {
-            err!("Organization not found.")
-        };
-        // User was invited to an organization, so they must be confirmed manually after acceptance
-        mail::send_invite_accepted(&user.email, &member.invited_by_email.unwrap_or(org.billing_email), &org.name)
-            .await?;
+    if !member.save_own_choice(MembershipStatus::Invited as i32, conn).await? {
+        err!("User already accepted the invitation", "The membership was changed or removed in the meantime");
     }
 
-    Ok(())
+    Ok(member)
+}
+
+/// Tells the inviter, in the background. The acceptance is saved by now, so a mail that fails is only logged: a client
+/// that is setting up an account can't start over.
+async fn send_org_invite_accepted(user: &User, member: Membership, conn: &DbConn) {
+    if CONFIG.mail_enabled()
+        && let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await
+    {
+        // User was invited to an organization, so they must be confirmed manually after acceptance
+        let (email, address) = (user.email.clone(), member.invited_by_email.unwrap_or(org.billing_email));
+        tokio::task::spawn(async move {
+            if let Err(e) = mail::send_invite_accepted(&email, &address, &org.name).await {
+                error!("Error sending invite accepted email: {e:#?}");
+            }
+        });
+    }
 }

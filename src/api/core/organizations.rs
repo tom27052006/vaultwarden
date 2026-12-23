@@ -8,8 +8,11 @@ use crate::{
     CONFIG,
     api::admin::FAKE_ADMIN_UUID,
     api::{
-        ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
-        core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
+        AnonymousNotify, ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
+        core::{
+            CipherSyncData, CipherSyncType, accept_org_invite, log_event, log_user_event, save_org_invite_acceptance,
+            send_org_invite_accepted, two_factor,
+        },
     },
     auth::{
         AccessImportExportHeaders, AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders,
@@ -21,11 +24,12 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
-            CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
-            Invitation, KeyId, MasterPasswordPolicyData, Membership, MembershipId, MembershipStatus, MembershipType,
-            OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, ResetPasswordDataModel,
-            SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
+            AuthRequest, AuthRequestId, Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher,
+            CollectionGroup, CollectionId, CollectionUser, CustomPermission, Device, DeviceId, DeviceType, EventType,
+            FillAssistPolicyData, Group, GroupId, GroupUser, Invitation, KeyId, MasterPasswordPolicyData, Membership,
+            MembershipId, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey,
+            OrganizationId, ResetPasswordDataModel, SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId,
+            custom_roles_enabled,
         },
     },
     mail,
@@ -98,6 +102,12 @@ pub fn routes() -> Vec<Route> {
         get_group_members,
         put_reset_password_enrollment,
         get_reset_password_details,
+        post_account_recovery_details,
+        post_admin_auth_request,
+        get_organization_auth_requests,
+        post_organization_auth_requests,
+        post_organization_auth_requests_deny,
+        post_organization_auth_request,
         get_pending_v2_upgrades,
         post_v2_upgrades,
         get_organization_private_key,
@@ -210,6 +220,11 @@ struct BulkMembershipIds {
 async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn) -> JsonResult {
     if !CONFIG.is_org_creation_allowed(&headers.user.email) {
         err!("User not allowed to create organizations")
+    }
+    // Its owner could set a master password with nothing but a session, see `set_initial_password()`. Upstream, the
+    // single organization policy that comes with trusted devices keeps these members from creating one.
+    if headers.user.password_hash.is_empty() {
+        err!("You may not create an organization without a master password.")
     }
     if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await {
         err!(
@@ -366,7 +381,15 @@ async fn get_user_collections(headers: Headers, conn: DbConn) -> Json<Value> {
 // The returned `Id` will then be passed to `get_master_password_policy` which will mainly ignore it
 #[get("/organizations/<identifier>/auto-enroll-status")]
 async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn) -> JsonResult {
-    let org = if identifier == FAKE_SSO_IDENTIFIER {
+    // An account without a master password only relies on the organization named for that, whatever the client knows
+    let onboarding = if headers.user.password_hash.is_empty() {
+        Membership::find_in_trusted_device_organization(&headers.user.uuid, &conn).await
+    } else {
+        None
+    };
+    let org = if let Some(member) = onboarding {
+        Organization::find_by_uuid(&member.org_uuid, &conn).await
+    } else if identifier == FAKE_SSO_IDENTIFIER {
         match Membership::find_main_user_org(&headers.user.uuid, &conn).await {
             Some(member) => Organization::find_by_uuid(&member.org_uuid, &conn).await,
             None => None,
@@ -1349,7 +1372,7 @@ async fn send_invite(
                 }
 
                 if !CONFIG.mail_enabled() {
-                    if user.password_hash.is_empty() {
+                    if user.is_invited() {
                         Invitation::new(email).save(&conn).await?;
                     } else {
                         // automatically accept existing users if mail is disabled
@@ -1496,7 +1519,7 @@ async fn reinvite_member_impl(
         err!("User not found.")
     };
 
-    if !CONFIG.invitations_allowed() && user.password_hash.is_empty() {
+    if !CONFIG.invitations_allowed() && user.is_invited() {
         err!("Invitations are not allowed.")
     }
 
@@ -1508,7 +1531,7 @@ async fn reinvite_member_impl(
 
     if CONFIG.mail_enabled() {
         mail::send_invite(&user, org_id.clone(), member.uuid, &org_name, Some(invited_by_email.to_owned())).await?;
-    } else if user.password_hash.is_empty() {
+    } else if user.is_invited() {
         let invitation = Invitation::new(&user.email);
         invitation.save(conn).await?;
     } else {
@@ -2732,6 +2755,15 @@ async fn put_policy(
         }
     }
 
+    // Accounts without a master password depend on it
+    // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/AdminConsole/OrganizationFeatures/Policies/PolicyEventHandlers/ResetPasswordPolicyEventHandler.cs>
+    if pol_type_enum == OrgPolicyType::ResetPassword
+        && CONFIG.trusted_device_organization().is_some_and(|id| id == *org_id)
+        && !(data.enabled && OrgPolicy::is_auto_enroll(data.data.as_ref()))
+    {
+        err!("Trusted device encryption is on and requires this policy.")
+    }
+
     if pol_type_enum == OrgPolicyType::FillAssist {
         let fill_assist_data = match data.data.as_ref() {
             None | Some(Value::Null) => FillAssistPolicyData {
@@ -3802,7 +3834,11 @@ async fn recover_account(
         }
     }
 
-    user.save(&conn).await?;
+    if req.reset_master_password {
+        user.save_password(&conn).await?;
+    } else {
+        user.save_settings(&conn).await?;
+    }
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -4022,19 +4058,50 @@ async fn get_reset_password_details(
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    let Some(org) = Organization::find_by_uuid(&org_id, &conn).await else {
+    Ok(Json(reset_password_details(&member_id, &headers.membership, &conn).await?))
+}
+
+/// The details of several members, which the clients need to approve all pending devices at once. Like upstream, it
+/// leaves out those who can't be recovered.
+#[post("/organizations/<org_id>/users/account-recovery-details", data = "<data>")]
+async fn post_account_recovery_details(
+    org_id: OrganizationId,
+    data: Json<BulkMembershipIds>,
+    headers: ManageResetPasswordHeaders,
+    conn: DbConn,
+) -> JsonResult {
+    if org_id != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+    let mut members = Vec::new();
+    for member_id in data.into_inner().ids {
+        if let Ok(details) = reset_password_details(&member_id, &headers.membership, &conn).await {
+            members.push(details);
+        }
+    }
+
+    Ok(Json(json!({
+        "data": members,
+        "object": "list",
+        "continuationToken": null
+    })))
+}
+
+async fn reset_password_details(member_id: &MembershipId, caller: &Membership, conn: &DbConn) -> ApiResult<Value> {
+    let org_id = &caller.org_uuid;
+    let Some(org) = Organization::find_by_uuid(org_id, conn).await else {
         err!("Required organization not found")
     };
 
-    let Some(member) = Membership::find_by_uuid_and_org(&member_id, &org_id, &conn).await else {
+    let Some(member) = Membership::find_by_uuid_and_org(member_id, org_id, conn).await else {
         err!("User to reset isn't member of required organization")
     };
 
-    let Some(user) = User::find_by_uuid(&member.user_uuid, &conn).await else {
+    let Some(user) = User::find_by_uuid(&member.user_uuid, conn).await else {
         err!("User not found")
     };
 
-    check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers.membership, &conn).await?;
+    check_reset_password_applicable_and_permissions(org_id, member_id, caller, conn).await?;
 
     // Set while `resetPasswordKey` still wraps the V1 user key of a member who upgraded to V2, until an admin re-wraps
     // it. Recovery needs it to get from that key to the member's current one.
@@ -4042,7 +4109,7 @@ async fn get_reset_password_details(
         member.v2_upgrade_token.as_deref().and_then(|t| serde_json::from_str::<V2UpgradeTokenData>(t).ok());
 
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationUserResponseModel.cs#L190
-    Ok(Json(json!({
+    Ok(json!({
         "object": "organizationUserResetPasswordDetails",
         "organizationUserId": member_id,
         "kdf": user.client_kdf_type,
@@ -4053,7 +4120,7 @@ async fn get_reset_password_details(
         "resetPasswordKey": member.reset_password_key,
         "encryptedPrivateKey": org.private_key,
         "v2UpgradeToken": v2_upgrade_token,
-    })))
+    }))
 }
 
 async fn check_reset_password_applicable_and_permissions(
@@ -4073,15 +4140,7 @@ async fn check_reset_password_applicable_and_permissions(
         err!("Organization user must accept the invitation for password reset functionality")
     }
 
-    if !may_recover_account(caller, &target_user) {
-        err!("No permission to reset this user's password")
-    }
-
-    // Recovering an account also gives access to the user's other organizations. A pending invitation doesn't count, or
-    // anyone could block the recovery by inviting the user.
-    if caller.has_type(MembershipType::Custom)
-        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn).await > 0
-    {
+    if !may_recover_account(caller, &target_user, conn).await {
         err!("No permission to reset this user's password")
     }
 
@@ -4091,7 +4150,10 @@ async fn check_reset_password_applicable_and_permissions(
 /// Whether `caller` may recover the account of `target`, who must not have more authority, as in Bitwarden: Owners
 /// may recover every member, Admins every member but Owners, and Custom members with Manage account recovery Users
 /// and the Custom members whose permissions they all have.
-fn may_recover_account(caller: &Membership, target: &Membership) -> bool {
+///
+/// Recovering an account also gives access to the user's other organizations, which a Custom member may not get that
+/// way. A pending invitation doesn't count, or anyone could block the recovery by inviting the user.
+async fn may_recover_account(caller: &Membership, target: &Membership, conn: &DbConn) -> bool {
     if caller.has_type(MembershipType::Owner) {
         true
     } else if caller.has_type(MembershipType::Admin) {
@@ -4100,6 +4162,8 @@ fn may_recover_account(caller: &Membership, target: &Membership) -> bool {
         caller.has_custom_permission(CustomPermission::ManageResetPassword)
             && custom_member_manages(target.atype)
             && caller.has_custom_permissions_of(target)
+            && Membership::count_accepted_confirmed_or_revoked_by_user(&target.user_uuid, &target.org_uuid, conn).await
+                == 0
     }
 }
 
@@ -4127,7 +4191,7 @@ async fn put_reset_password_enrollment(
     data: Json<OrganizationUserResetPasswordEnrollmentRequest>,
     conn: DbConn,
 ) -> EmptyResult {
-    let mut membership = headers.membership;
+    let membership = headers.membership;
     let mut user = headers.user;
 
     if user_id != user.uuid {
@@ -4143,7 +4207,15 @@ async fn put_reset_password_enrollment(
         err!("Reset password can't be withdrawn due to an enterprise policy");
     }
 
-    if reset_password_key.is_some() {
+    // While an account without a master password is set up, it has nothing to prove it with. Unlike upstream, only its
+    // first enrollment goes without, so that a session alone can't replace the key that protects the account.
+    let onboarding = user.password_hash.is_empty()
+        && user.private_key.is_some()
+        && membership.reset_password_key.is_none()
+        && Membership::find_in_trusted_device_organization(&user.uuid, &conn)
+            .await
+            .is_some_and(|m| m.org_uuid == org_id);
+    if reset_password_key.is_some() && !onboarding {
         PasswordOrOtpData {
             master_password_hash: reset_request.master_password_hash,
             otp: reset_request.otp,
@@ -4152,20 +4224,299 @@ async fn put_reset_password_enrollment(
         .await?;
     }
 
-    membership.reset_password_key = reset_password_key;
-    // A new key already wraps the current user key and a withdrawal leaves none. An upgrade token left from an earlier
-    // V2 upgrade would only get the member unenrolled by the account recovery V2 upgrade.
-    membership.v2_upgrade_token = None;
-    membership.save(&conn).await?;
-
-    let event_type = if membership.reset_password_key.is_some() {
+    let event_type = if reset_password_key.is_some() {
         EventType::OrganizationUserResetPasswordEnroll
     } else {
         EventType::OrganizationUserResetPasswordWithdraw
     };
+    let invited = membership.has_status(MembershipStatus::Invited);
+    let member_id = membership.uuid.clone();
 
-    log_event(event_type, &membership.uuid, &org_id, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    if onboarding && let Some(key) = reset_password_key {
+        let membership = save_onboarding_enrollment(membership, key, &conn).await?;
+        if invited {
+            send_org_invite_accepted(&user, membership, &conn).await;
+        }
+    } else {
+        save_enrollment(membership, reset_password_key, &conn).await?;
+    }
 
+    log_event(event_type, &member_id, &org_id, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+
+    Ok(())
+}
+
+async fn save_enrollment(
+    mut member: Membership,
+    reset_password_key: Option<String>,
+    conn: &DbConn,
+) -> ApiResult<Membership> {
+    member.reset_password_key = reset_password_key;
+    // A new key already wraps the current user key and a withdrawal leaves none. An upgrade token left from an earlier
+    // V2 upgrade would only get the member unenrolled by the account recovery V2 upgrade.
+    member.v2_upgrade_token = None;
+    if !member.save_own_choice(member.status, conn).await? {
+        err!("The membership was changed in the meantime")
+    }
+    Ok(member)
+}
+
+/// Enrolls an account that is set up without a master password. Like upstream, that also accepts the invitation.
+pub(super) async fn save_onboarding_enrollment(
+    member: Membership,
+    reset_password_key: String,
+    conn: &DbConn,
+) -> ApiResult<Membership> {
+    if member.has_status(MembershipStatus::Invited) {
+        save_org_invite_acceptance(member, Some(reset_password_key), conn).await
+    } else {
+        save_enrollment(member, Some(reset_password_key), conn).await
+    }
+}
+
+// Device approvals: a member asks the organization that holds their user key for account recovery to unlock a new device
+// with it. Who may recover the account of a member may therefore also approve their devices.
+//
+// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Api/AdminConsole/Controllers/OrganizationAuthRequestsController.cs>
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminAuthRequestData {
+    access_code: String,
+    device_identifier: DeviceId,
+    public_key: String,
+}
+
+#[post("/auth-requests/admin-request", data = "<data>")]
+async fn post_admin_auth_request(data: Json<AdminAuthRequestData>, headers: Headers, conn: DbConn) -> JsonResult {
+    // Every request sends mails
+    crate::ratelimit::check_limit_login(&headers.ip.ip)?;
+
+    let data = data.into_inner();
+    let Headers {
+        device,
+        user,
+        ip,
+        ..
+    } = headers;
+    if data.device_identifier != device.uuid {
+        err!("AuthRequest doesn't exist", "The request is for another device")
+    }
+
+    // Like upstream, each organization gets a request of its own, and the client waits for the answer to the first one
+    let mut first_request = None;
+    let mut approvers = Vec::new();
+    for member in Membership::find_for_device_approval(&user.uuid, &conn).await {
+        let mut auth_request = AuthRequest::new(
+            user.uuid.clone(),
+            device.uuid.clone(),
+            device.atype,
+            ip.ip.to_string(),
+            data.access_code.clone(),
+            data.public_key.clone(),
+        );
+        auth_request.organization_uuid = Some(member.org_uuid.clone());
+        auth_request.save(&conn).await?;
+        first_request.get_or_insert(auth_request);
+
+        for approver in Membership::find_by_org(&member.org_uuid, &conn).await {
+            if approver.uuid != member.uuid
+                && approver.has_status(MembershipStatus::Confirmed)
+                && may_recover_account(&approver, &member, &conn).await
+                && let Some(approver) = User::find_by_uuid(&approver.user_uuid, &conn).await
+                && approver.enabled
+            {
+                approvers.push((approver.email, member.org_uuid.clone()));
+            }
+        }
+    }
+    let Some(auth_request) = first_request else {
+        err!("No organization can approve this device", "The user isn't enrolled in account recovery")
+    };
+
+    log_user_event(EventType::UserRequestedDeviceApproval, &user.uuid, device.atype, &ip.ip, &conn).await;
+
+    // In the background, since a mail server that doesn't answer would hold up the request
+    tokio::task::spawn(async move {
+        for (approver, org_id) in approvers {
+            if let Err(e) = mail::send_device_approval_requested(&approver, &user.email, &org_id).await {
+                error!("Error sending device approval request email: {e:#?}");
+            }
+        }
+    });
+
+    Ok(Json(auth_request.to_json()))
+}
+
+/// The pending device approvals of the members whose account `caller` may recover. Like upstream, an organization
+/// without account recovery has none, which is no error.
+async fn find_answerable_auth_requests(caller: &Membership, conn: &DbConn) -> Vec<(AuthRequest, Membership, String)> {
+    let mut auth_requests = Vec::new();
+    if OrgPolicy::org_uses_account_recovery(&caller.org_uuid, conn).await {
+        for pending in AuthRequest::find_pending_by_org(&caller.org_uuid, conn).await {
+            if may_recover_account(caller, &pending.1, conn).await {
+                auth_requests.push(pending);
+            }
+        }
+    }
+    auth_requests
+}
+
+#[get("/organizations/<org_id>/auth-requests")]
+async fn get_organization_auth_requests(
+    org_id: OrganizationId,
+    headers: ManageResetPasswordHeaders,
+    conn: DbConn,
+) -> JsonResult {
+    if org_id != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+    let auth_requests = find_answerable_auth_requests(&headers.membership, &conn).await;
+
+    Ok(Json(json!({
+        "data": auth_requests
+            .iter()
+            .map(|(auth_request, member, email)| auth_request.to_json_for_organization(member, email))
+            .collect::<Vec<Value>>(),
+        "object": "list",
+        "continuationToken": null
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrganizationAuthRequestAnswer {
+    id: AuthRequestId,
+    approved: bool,
+    key: Option<String>,
+}
+
+/// Returns how many requests were answered. Like upstream's bulk endpoint, it passes over those that can't be.
+async fn answer_auth_requests(
+    answers: Vec<OrganizationAuthRequestAnswer>,
+    org_id: &OrganizationId,
+    headers: &ManageResetPasswordHeaders,
+    conn: &DbConn,
+    ant: &AnonymousNotify<'_>,
+    nt: &Notify<'_>,
+) -> ApiResult<usize> {
+    if *org_id != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+
+    let mut answered = 0;
+    let mut mails = Vec::new();
+    for (mut auth_request, member, email) in find_answerable_auth_requests(&headers.membership, conn).await {
+        let Some(answer) = answers.iter().find(|answer| answer.id == auth_request.uuid) else {
+            continue;
+        };
+        if answer.approved {
+            auth_request.enc_key = answer.key.clone().filter(|key| !key.is_empty());
+            if auth_request.enc_key.is_none() {
+                continue;
+            }
+        }
+        let now = chrono::Utc::now().naive_utc();
+        auth_request.approved = Some(answer.approved);
+        auth_request.response_date = Some(now);
+        if !auth_request.save_answer(conn).await? {
+            continue;
+        }
+        answered += 1;
+
+        let event_type = if answer.approved {
+            EventType::OrganizationUserApprovedAuthRequest
+        } else {
+            EventType::OrganizationUserRejectedAuthRequest
+        };
+        log_event(event_type, &member.uuid, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
+            .await;
+
+        // Like upstream, a denial isn't pushed: whoever asked may not be the member
+        if answer.approved {
+            ant.send_auth_response(&member.user_uuid, &auth_request.uuid);
+            nt.send_auth_response(&member.user_uuid, &auth_request.uuid, &headers.device, conn).await;
+            mails.push((email, auth_request.request_ip, now, DeviceType::from_i32(auth_request.device_type)));
+        }
+    }
+    // In the background, as for the request
+    tokio::task::spawn(async move {
+        for (email, ip, now, device_type) in mails {
+            if let Err(e) = mail::send_trusted_device_admin_approval(&email, &ip, &now, device_type).await {
+                error!("Error sending device approval email: {e:#?}");
+            }
+        }
+    });
+    Ok(answered)
+}
+
+#[post("/organizations/<org_id>/auth-requests", data = "<data>")]
+async fn post_organization_auth_requests(
+    org_id: OrganizationId,
+    data: Json<Vec<OrganizationAuthRequestAnswer>>,
+    headers: ManageResetPasswordHeaders,
+    conn: DbConn,
+    ant: AnonymousNotify<'_>,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    answer_auth_requests(data.into_inner(), &org_id, &headers, &conn, &ant, &nt).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct BulkAuthRequestIds {
+    ids: Vec<AuthRequestId>,
+}
+
+#[post("/organizations/<org_id>/auth-requests/deny", data = "<data>")]
+async fn post_organization_auth_requests_deny(
+    org_id: OrganizationId,
+    data: Json<BulkAuthRequestIds>,
+    headers: ManageResetPasswordHeaders,
+    conn: DbConn,
+    ant: AnonymousNotify<'_>,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    let answers = data
+        .into_inner()
+        .ids
+        .into_iter()
+        .map(|id| OrganizationAuthRequestAnswer {
+            id,
+            approved: false,
+            key: None,
+        })
+        .collect();
+    answer_auth_requests(answers, &org_id, &headers, &conn, &ant, &nt).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminAuthRequestUpdateData {
+    request_approved: bool,
+    encrypted_user_key: Option<String>,
+}
+
+#[post("/organizations/<org_id>/auth-requests/<request_id>", data = "<data>", rank = 1)]
+async fn post_organization_auth_request(
+    org_id: OrganizationId,
+    request_id: AuthRequestId,
+    data: Json<AdminAuthRequestUpdateData>,
+    headers: ManageResetPasswordHeaders,
+    conn: DbConn,
+    ant: AnonymousNotify<'_>,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    let data = data.into_inner();
+    let answer = OrganizationAuthRequestAnswer {
+        id: request_id,
+        approved: data.request_approved,
+        key: data.encrypted_user_key,
+    };
+    if answer_auth_requests(vec![answer], &org_id, &headers, &conn, &ant, &nt).await? == 0 {
+        err_code!("Resource not found.", "No such pending request, or no key to approve it", Status::NotFound.code)
+    }
     Ok(())
 }
 
@@ -4529,7 +4880,7 @@ mod tests {
             for (caller, row) in members.iter().zip(["111111", "011111", "000000", "000000", "000110", "000111"]) {
                 for (target, allowed) in members.iter().zip(row.chars()) {
                     assert_eq!(
-                        may_recover_account(caller, target),
+                        may_recover_account(caller, target, &conn).await,
                         allowed == '1',
                         "{} {}",
                         caller.atype,
@@ -4537,11 +4888,18 @@ mod tests {
                     );
                 }
             }
+            // A Custom member may not reach another organization of the target that way
+            let other_org = test_db::organization(&conn).await;
+            let mut elsewhere = Membership::new(members[3].user_uuid.clone(), other_org.uuid, None);
+            elsewhere.status = MembershipStatus::Accepted as i32;
+            elsewhere.save(&conn).await.unwrap();
+            assert!(!may_recover_account(&members[4], &members[3], &conn).await);
             // Manage account recovery alone lists only the confirmed members enrolled in account recovery
             for (i, status) in [(2, MembershipStatus::Accepted), (3, MembershipStatus::Confirmed)] {
                 members[i].status = status as i32;
                 members[i].reset_password_key = Some("key".into());
                 members[i].save(&conn).await.unwrap();
+                members[i].rotate_recovery_key(&conn).await.unwrap();
             }
             let data = GetOrgUserData {
                 include_collections: None,

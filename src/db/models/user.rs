@@ -6,7 +6,7 @@ use std::cmp;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     auth::DEFAULT_ACCESS_VALIDITY,
     crypto,
     db::{
@@ -190,6 +190,12 @@ impl User {
         }
     }
 
+    /// An invited user who hasn't set up the account yet. One that is only used with trusted devices has keys, but no
+    /// master password either.
+    pub fn is_invited(&self) -> bool {
+        self.password_hash.is_empty() && self.private_key.is_none()
+    }
+
     pub fn is_v2(&self) -> bool {
         self.signed_public_key.is_some() && self.security_state.is_some() && self.security_version.is_some()
     }
@@ -273,7 +279,8 @@ impl User {
         exceptions.retain(|e| e.routes.is_some() && !e.is_expired());
         self.set_stamp_exceptions(&exceptions);
         Device::rotate_refresh_tokens_by_user(&self.uuid, conn).await?;
-        Ok(())
+        // The logins that wait for an approval, or didn't use theirs yet, end like the sessions
+        AuthRequest::delete_all_by_user(&self.uuid, conn).await
     }
 
     /// Resets the stamp but lets issued access tokens run out, as upstream only checks it on refresh.
@@ -415,7 +422,7 @@ impl User {
         let twofactor_enabled = !TwoFactor::find_by_user(&self.uuid, conn).await.is_empty();
 
         // TODO: Might want to save the status field in the DB
-        let status = if self.password_hash.is_empty() {
+        let status = if self.is_invited() {
             UserStatus::Invited
         } else {
             UserStatus::Enabled
@@ -449,6 +456,8 @@ impl User {
         })
     }
 
+    /// Saves a new user, or everything of an existing one. That writes back the whole copy read earlier, and with it
+    /// the old keys, if a rotation replaced them meanwhile. So use the functions below for anything else.
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
@@ -476,6 +485,133 @@ impl User {
                     .map_res("Error saving user")
             }
         }
+    }
+
+    /// Saves everything that has nothing to do with the keys, the master password or the sessions.
+    pub async fn save_settings(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.run(move |conn| {
+            diesel::update(users::table.filter(users::uuid.eq(&self.uuid)))
+                .set((
+                    users::updated_at.eq(self.updated_at),
+                    users::verified_at.eq(self.verified_at),
+                    users::last_verifying_at.eq(self.last_verifying_at),
+                    users::login_verify_count.eq(self.login_verify_count),
+                    users::email_new.eq(&self.email_new),
+                    users::email_new_token.eq(&self.email_new_token),
+                    users::name.eq(&self.name),
+                    users::totp_recover.eq(&self.totp_recover),
+                    users::equivalent_domains.eq(&self.equivalent_domains),
+                    users::excluded_globals.eq(&self.excluded_globals),
+                    users::api_key.eq(&self.api_key),
+                    users::avatar_color.eq(&self.avatar_color),
+                ))
+                .execute(conn)
+                .map_res("Error saving user")
+        })
+        .await
+    }
+
+    /// Saves whether the user is enabled, and a new security stamp.
+    pub async fn save_access(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.run(move |conn| {
+            diesel::update(users::table.filter(users::uuid.eq(&self.uuid)))
+                .set((
+                    users::updated_at.eq(self.updated_at),
+                    users::enabled.eq(self.enabled),
+                    users::security_stamp.eq(&self.security_stamp),
+                    users::stamp_exception.eq(&self.stamp_exception),
+                ))
+                .execute(conn)
+                .map_res("Error saving user")
+        })
+        .await
+    }
+
+    /// Saves a changed master password, only while the user key it wraps is still the current one.
+    pub async fn save_password(&mut self, conn: &DbConn) -> EmptyResult {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+
+        self.updated_at = Utc::now().naive_utc();
+        let user = &*self;
+        let updated: usize = conn
+            .run(move |conn| {
+                diesel::update(users::table)
+                    .filter(users::uuid.eq(&user.uuid))
+                    .filter(users::private_key.is_null().or(users::private_key.eq(&user.private_key)))
+                    .set(user)
+                    .execute(conn)
+                    .map_res("Error saving user")
+            })
+            .await?;
+
+        if updated == 0 {
+            err!("Invalid user key sent in master-password unlock data.")
+        }
+        Ok(())
+    }
+
+    /// Records the id of the user key, only while none is recorded and the key is still the one the user was read
+    /// with. Returns whether it did.
+    pub async fn set_key_id_if_absent(&self, key_id: &KeyId, conn: &DbConn) -> ApiResult<bool> {
+        let now = Utc::now().naive_utc();
+        conn.run(move |conn| {
+            diesel::update(users::table)
+                .filter(users::uuid.eq(&self.uuid))
+                .filter(users::key_id.is_null())
+                .filter(users::private_key.eq(&self.private_key))
+                .set((users::updated_at.eq(now), users::key_id.eq(key_id)))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error setting the user key id")
+        })
+        .await
+    }
+
+    /// Saves the first keys of the account. Returns false when it has some by now, which must never be replaced.
+    pub async fn save_first_keys(&self, conn: &DbConn) -> ApiResult<bool> {
+        let now = Utc::now().naive_utc();
+        conn.run(move |conn| {
+            diesel::update(users::table)
+                .filter(users::uuid.eq(&self.uuid))
+                .filter(users::private_key.is_null())
+                .filter(users::public_key.is_null())
+                .set((
+                    users::updated_at.eq(now),
+                    users::private_key.eq(&self.private_key),
+                    users::public_key.eq(&self.public_key),
+                    users::signed_public_key.eq(&self.signed_public_key),
+                    users::security_state.eq(&self.security_state),
+                    users::security_version.eq(self.security_version),
+                    users::key_id.eq(&self.key_id),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving the keys of the user")
+        })
+        .await
+    }
+
+    /// Saves the user with a first master password. Returns false when the account isn't as it was read by now, with
+    /// the security stamp `stamp`: a password or keys it got meanwhile, also from a rotation, must never be replaced.
+    pub async fn save_first_password(&mut self, had_keys: bool, stamp: &str, conn: &DbConn) -> ApiResult<bool> {
+        self.updated_at = Utc::now().naive_utc();
+        conn.run(move |conn| {
+            diesel::update(users::table)
+                .filter(users::uuid.eq(&self.uuid))
+                .filter(users::password_hash.eq(Vec::new()))
+                .filter(users::security_stamp.eq(stamp))
+                .filter(users::private_key.is_not_null().eq(had_keys))
+                .filter(users::private_key.is_null().or(users::private_key.eq(&self.private_key)))
+                .set(&*self)
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving the master password")
+        })
+        .await
     }
 
     pub async fn check_persist_kdf_upgrade(&mut self, pwd_hash: &str, conn: &DbConn) -> EmptyResult {
@@ -878,5 +1014,33 @@ mod tests {
         assert!(!user(Some("2.iv|data|mac"), Some(2)).has_v2_encryption());
         assert!(!user(Some("7"), Some(2)).has_v2_encryption());
         assert!(!user(None, Some(2)).has_v2_encryption());
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn an_account_without_a_master_password_keeps_its_first_keys() {
+        crate::db::test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("user@example.com", None);
+            user.save(&conn).await.unwrap();
+            let stored = async || User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            let (mut first, mut second, mut login) = (stored().await, stored().await, stored().await);
+            first.private_key = Some(String::from("first"));
+            second.private_key = Some(String::from("second"));
+
+            assert!(first.save_first_keys(&conn).await.unwrap());
+            assert!(!second.save_first_keys(&conn).await.unwrap());
+            login.save_settings(&conn).await.unwrap();
+            assert_eq!(stored().await.private_key.as_deref(), Some("first"));
+            assert!(!stored().await.is_invited(), "no one may register over it");
+
+            let (mut rotated, mut late) = (stored().await, stored().await);
+            rotated.private_key = Some(String::from("rotated"));
+            rotated.save(&conn).await.unwrap();
+            late.password_hash = vec![1];
+            let stamp = late.security_stamp.clone();
+            assert!(!late.save_first_password(true, &stamp, &conn).await.unwrap());
+            assert_eq!(stored().await.private_key.as_deref(), Some("rotated"));
+        });
     }
 }

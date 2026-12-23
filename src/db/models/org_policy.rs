@@ -371,6 +371,18 @@ impl OrgPolicy {
         Ok(())
     }
 
+    /// Whether the organization can recover the accounts of its members, and so approve their devices
+    pub async fn org_uses_account_recovery(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+        CONFIG.mail_enabled()
+            && Self::find_by_org_and_type(org_uuid, OrgPolicyType::ResetPassword, conn).await.is_some_and(|p| p.enabled)
+    }
+
+    /// Whether the data of an account recovery policy enrolls new members automatically
+    pub fn is_auto_enroll(data: Option<&Value>) -> bool {
+        data.and_then(|data| serde_json::from_value::<ResetPasswordDataModel>(data.clone()).ok())
+            .is_some_and(|data| data.auto_enroll_enabled)
+    }
+
     pub async fn org_is_reset_password_auto_enroll(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
         // Account recovery depends on outbound mail. When SMTP is disabled, treat the
         // auto-enroll policy as inactive so invites/registration are not forced to

@@ -290,6 +290,27 @@ impl Send {
         now < self.deletion_date
     }
 
+    /// Saves only how the Send is protected, but not its key, see `Cipher::save_deleted_at`.
+    pub async fn save_auth(&mut self, conn: &DbConn) -> EmptyResult {
+        self.update_users_revision(conn).await;
+        self.revision_date = Utc::now().naive_utc();
+
+        conn.run(move |conn| {
+            diesel::update(sends::table.filter(sends::uuid.eq(&self.uuid)))
+                .set((
+                    sends::revision_date.eq(self.revision_date),
+                    sends::auth_type.eq(self.auth_type),
+                    sends::emails.eq(&self.emails),
+                    sends::password_hash.eq(&self.password_hash),
+                    sends::password_salt.eq(&self.password_salt),
+                    sends::password_iter.eq(self.password_iter),
+                ))
+                .execute(conn)
+                .map_res("Error saving send")
+        })
+        .await
+    }
+
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         self.update_users_revision(conn).await;
 

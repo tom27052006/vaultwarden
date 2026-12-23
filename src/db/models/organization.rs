@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn,
         schema::{
@@ -24,8 +24,8 @@ use crate::{
 use macros::UuidFromParam;
 
 use super::{
-    Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId, GroupUser, KeyId,
-    OrgPolicy, OrgPolicyType, TwoFactor, User, UserId,
+    AuthRequest, Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId,
+    GroupUser, KeyId, OrgPolicy, OrgPolicyType, TwoFactor, User, UserId,
 };
 
 /// A membership whose account recovery key still wraps the member's V1 user key: an upgrade to V2 encryption can't
@@ -73,6 +73,10 @@ pub struct Membership {
     pub akey: String,
     pub status: i32,
     pub atype: i32,
+    /// The user key for account recovery. Only dedicated updates write it and `v2_upgrade_token` (`save_own_choice`,
+    /// `rotate_recovery_key` and `apply_v2_upgrade`). `save` leaves them alone, so a copy read earlier can't bring back
+    /// the key from before a rotation.
+    #[diesel(skip_update)]
     pub reset_password_key: Option<String>,
     pub external_id: Option<String>,
 
@@ -89,6 +93,7 @@ pub struct Membership {
     manage_reset_password: bool,
 
     /// The user's v2 upgrade token, for the org to unwrap the v2 user key after an upgrade. Opaque to us.
+    #[diesel(skip_update)]
     pub v2_upgrade_token: Option<String>,
 }
 
@@ -773,6 +778,7 @@ impl Organization {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
+        AuthRequest::delete_all_by_organization(&self.uuid, conn).await?;
         Cipher::delete_all_by_organization(&self.uuid, conn).await?;
         Collection::delete_all_by_organization(&self.uuid, conn).await?;
         Membership::delete_all_by_organization(&self.uuid, conn).await?;
@@ -826,6 +832,16 @@ impl Membership {
         // A Manager is shown with the 3 Collection permissions set, when they have the access_all permission
         let permissions = self.custom_permissions_json();
 
+        // SSO is set up for the whole server. The clients only use this and `ssoEnabled` to tell whether the
+        // organization approves the devices of its members. Upstream, that always comes with account recovery.
+        let sso_member_decryption_type = if CONFIG.sso_trusted_device_encryption()
+            && OrgPolicy::org_uses_account_recovery(&self.org_uuid, conn).await
+        {
+            2 // Trusted devices
+        } else {
+            0 // Master password
+        };
+
         // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/ProfileOrganizationResponseModel.cs
         json!({
             "id": self.org_uuid,
@@ -849,7 +865,8 @@ impl Membership {
             "useResetPassword": CONFIG.mail_enabled(),
             "ssoBound": false, // Not supported
             "useSso": false, // Not supported
-            "ssoEnabled": false,
+            "ssoEnabled": CONFIG.sso_enabled(),
+            "ssoMemberDecryptionType": sso_member_decryption_type,
             "useKeyConnector": false,
             "useSecretsManager": false, // Not supported (Not AGPLv3 Licensed)
             "usePasswordManager": true,
@@ -1095,6 +1112,43 @@ impl Membership {
                     .map_res("Error adding user to organization")
             }
         }
+    }
+
+    /// Saves what the members decide themselves: to accept the invitation, and to enroll in account recovery. Returns
+    /// false, and saves nothing, when the membership doesn't have the given status any more, so that it neither undoes
+    /// a revocation nor brings back a removed member.
+    pub async fn save_own_choice(&self, previous_status: i32, conn: &DbConn) -> ApiResult<bool> {
+        User::update_uuid_revision(&self.user_uuid, conn).await;
+
+        conn.run(move |conn| {
+            diesel::update(users_organizations::table)
+                .filter(users_organizations::uuid.eq(&self.uuid))
+                .filter(users_organizations::status.eq(previous_status))
+                .set((
+                    users_organizations::status.eq(self.status),
+                    users_organizations::invited_by_email.eq(&self.invited_by_email),
+                    users_organizations::reset_password_key.eq(&self.reset_password_key),
+                    users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving membership")
+        })
+        .await
+    }
+
+    /// Saves the account recovery key that a rotation wrapped anew, or the upgrade token it left instead.
+    pub async fn rotate_recovery_key(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(users_organizations::table.filter(users_organizations::uuid.eq(&self.uuid)))
+                .set((
+                    users_organizations::reset_password_key.eq(&self.reset_password_key),
+                    users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
+                ))
+                .execute(conn)
+                .map_res("Error saving membership")
+        })
+        .await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
@@ -1651,6 +1705,42 @@ impl Membership {
                 .ok()
         })
         .await
+    }
+
+    /// The membership in the organization of `SSO_TRUSTED_DEVICE_ORGANIZATION`, if it can protect an account without
+    /// a master password: its account recovery then holds the only copy of the user key besides the trusted devices.
+    pub async fn find_in_trusted_device_organization(user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        let org_uuid = CONFIG.trusted_device_organization()?.into();
+        let member = Self::find_by_user_and_org(user_uuid, &org_uuid, conn)
+            .await
+            .filter(|m| m.status >= MembershipStatus::Invited as i32)?;
+        let org = Organization::find_by_uuid(&org_uuid, conn).await?;
+
+        (org.public_key.is_some() && OrgPolicy::org_is_reset_password_auto_enroll(&org_uuid, conn).await)
+            .then_some(member)
+    }
+
+    /// Whether the user may recover the accounts of others in an organization. Like upstream, that takes a master
+    /// password, and the clients ask for one.
+    pub async fn user_manages_account_recovery(user_uuid: &UserId, conn: &DbConn) -> bool {
+        Self::find_confirmed_by_user(user_uuid, conn)
+            .await
+            .iter()
+            .any(|m| m.is_owner() || m.is_admin() || m.has_custom_permission(CustomPermission::ManageResetPassword))
+    }
+
+    /// The memberships whose organization can approve a new device of the user, with the key it holds for their account
+    /// recovery. The clients only wait for the first one: the organization of `SSO_TRUSTED_DEVICE_ORGANIZATION`, then the
+    /// one with the least authority, which the most other members may recover.
+    pub async fn find_for_device_approval(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        if !CONFIG.sso_enabled() || !CONFIG.sso_trusted_device_encryption() || !CONFIG.mail_enabled() {
+            return Vec::new();
+        }
+        let named = CONFIG.trusted_device_organization();
+        let mut members = Self::find_by_user_and_policy(user_uuid, OrgPolicyType::ResetPassword, conn).await;
+        members.retain(|m| m.reset_password_key.is_some());
+        members.sort_by_key(|m| (named.as_deref() != Some(&*m.org_uuid), MembershipType::from_i32(m.atype)));
+        members
     }
 
     pub async fn find_main_user_org(user_uuid: &str, conn: &DbConn) -> Option<Self> {

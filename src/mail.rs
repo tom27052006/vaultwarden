@@ -645,6 +645,43 @@ pub async fn send_test(address: &str) -> EmptyResult {
     send_email(address, &subject, body_html, body_text).await
 }
 
+/// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/MailTemplates/Handlebars/AdminConsole/SelfHostNotifyAdminDeviceApprovalRequested.text.hbs>
+pub async fn send_device_approval_requested(address: &str, user_email: &str, org_id: &OrganizationId) -> EmptyResult {
+    let (subject, body_html, body_text) = get_text(
+        "email/device_approval_requested",
+        json!({
+            "url": format!("{}/#/organizations/{org_id}/settings/device-approvals", CONFIG.domain()),
+            "img_src": CONFIG._smtp_img_src(),
+            "user_email": user_email,
+            "org_id": org_id,
+        }),
+    )?;
+
+    send_email(address, &subject, body_html, body_text).await
+}
+
+/// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/MailTemplates/Handlebars/Auth/TrustedDeviceAdminApproval.text.hbs>
+pub async fn send_trusted_device_admin_approval(
+    address: &str,
+    ip: &str,
+    dt: &NaiveDateTime,
+    device_type: DeviceType,
+) -> EmptyResult {
+    let fmt = "%A, %B %_d, %Y at %r %Z";
+    let (subject, body_html, body_text) = get_text(
+        "email/trusted_device_admin_approval",
+        json!({
+            "url": CONFIG.domain(),
+            "img_src": CONFIG._smtp_img_src(),
+            "device_type": device_type.to_string(),
+            "ip": ip,
+            "datetime": crate::util::format_naive_datetime_local(dt, fmt),
+        }),
+    )?;
+
+    send_email(address, &subject, body_html, body_text).await
+}
+
 pub async fn send_admin_account_recovery(
     address: &str,
     user_name: &str,

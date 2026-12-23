@@ -602,6 +602,21 @@ impl Cipher {
         }
     }
 
+    /// Saves only whether the cipher is in the trash. `save` writes back the whole copy read earlier, and with it the
+    /// content from before a key rotation, if one finished meanwhile.
+    pub async fn save_deleted_at(&mut self, conn: &DbConn) -> EmptyResult {
+        self.update_users_revision(conn).await;
+        self.updated_at = Utc::now().naive_utc();
+
+        conn.run(move |conn| {
+            diesel::update(ciphers::table.filter(ciphers::uuid.eq(&self.uuid)))
+                .set((ciphers::updated_at.eq(self.updated_at), ciphers::deleted_at.eq(self.deleted_at)))
+                .execute(conn)
+                .map_res("Error saving cipher")
+        })
+        .await
+    }
+
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         self.update_users_revision(conn).await;
 

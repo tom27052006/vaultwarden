@@ -1060,6 +1060,12 @@ async fn put_cipher_impl(
 ) -> JsonResult {
     let data: CipherData = data.into_inner();
 
+    // Unlike in upstream's database, reading doesn't wait for a key rotation that is running. Its new revision dates
+    // have to refuse an edit that is still encrypted with the old key, see `validate_cipher_update`.
+    if data.organization_id.is_none() {
+        User::update_uuid_revision(&headers.user.uuid, &conn).await;
+    }
+
     let Some(mut cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
         err!("Cipher doesn't exist")
     };
@@ -2579,7 +2585,7 @@ async fn delete_cipher_by_uuid(
 
     if *delete_options == CipherDeleteOptions::SoftSingle || *delete_options == CipherDeleteOptions::SoftMulti {
         cipher.deleted_at = Some(Utc::now().naive_utc());
-        cipher.save(conn).await?;
+        cipher.save_deleted_at(conn).await?;
         if *delete_options == CipherDeleteOptions::SoftSingle {
             nt.send_cipher_update(
                 UpdateType::SyncCipherUpdate,
@@ -2662,7 +2668,7 @@ async fn restore_cipher_by_uuid(
     }
 
     cipher.deleted_at = None;
-    cipher.save(conn).await?;
+    cipher.save_deleted_at(conn).await?;
 
     if !multi_restore {
         nt.send_cipher_update(

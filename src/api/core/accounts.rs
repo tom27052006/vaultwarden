@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use chrono::Utc;
 use num_traits::FromPrimitive;
@@ -14,7 +14,10 @@ use crate::{
     CONFIG,
     api::{
         AnonymousNotify, ApiResult, EmptyResult, JsonResult, LogOutReason, Notify, PasswordOrOtpData, UpdateType,
-        core::{accept_org_invite, log_user_event, two_factor::email},
+        core::{
+            accept_org_invite, log_event, log_user_event, organizations::save_onboarding_enrollment,
+            send_org_invite_accepted, two_factor::email,
+        },
         master_password_policy, push_logout_to_relay, register_push_device, unregister_push_device,
     },
     auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email},
@@ -24,8 +27,8 @@ use crate::{
         models::{
             AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
             EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership,
-            MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm,
-            SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
+            MembershipId, MembershipStatus, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId,
+            SignatureAlgorithm, SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
     mail,
@@ -50,6 +53,8 @@ pub fn routes() -> Vec<rocket::Route> {
         post_password,
         post_set_password,
         post_sso_jit_provision_finish_password,
+        post_sso_jit_provision_finish_trusted_device,
+        put_update_tde_offboarding_password,
         post_kdf,
         get_key_rotation_data,
         post_rotatekey,
@@ -79,6 +84,8 @@ pub fn routes() -> Vec<rocket::Route> {
         put_clear_device_token,
         post_clear_device_token,
         put_device_keys,
+        post_deactivate_device,
+        delete_device,
         get_tasks,
         post_auth_request,
         get_auth_request,
@@ -618,7 +625,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let mut user = match existing_user {
         Some((user, sso_user)) => {
             // An account that an identity provider is linked to gets its master password after logging in with SSO
-            if !user.password_hash.is_empty() || sso_user.is_some() {
+            if !user.is_invited() || sso_user.is_some() {
                 err!("Registration not allowed or user already exists")
             }
 
@@ -792,7 +799,13 @@ async fn set_initial_password(
     }
     let mut user = headers.user;
 
-    if user.private_key.is_some() || !user.password_hash.is_empty() {
+    if !user.password_hash.is_empty() {
+        err!("Account already initialized, cannot set password")
+    }
+    // An account that was set up with trusted devices keeps its keys, and has accepted its invitation. Unlike upstream,
+    // a session alone can't set a master password for it, only when the clients have to ask for one.
+    let has_keys = user.private_key.is_some();
+    if has_keys && !Membership::user_manages_account_recovery(&user.uuid, conn).await {
         err!("Account already initialized, cannot set password")
     }
 
@@ -806,6 +819,12 @@ async fn set_initial_password(
     enforce_password_hint_setting(password_hint.as_ref())?;
 
     let account_keys = ValidatedAccountKeys::for_set_password(&data.compat, data.account_keys, data.keys)?;
+    if has_keys {
+        if account_keys.is_some() {
+            err!("Cannot replace existing key(s) with new key(s).")
+        }
+        validate_key_id_unchanged(&user, data.compat.key_id().as_ref())?;
+    }
 
     set_kdf_data(&mut user, data.compat.kdf())?;
 
@@ -813,7 +832,9 @@ async fn set_initial_password(
         &data.compat.hash(),
         Some(data.compat.key()),
         false,
-        Some(vec![String::from("revision_date")]), // We need to allow revision-date to use the old security_timestamp
+        // We need to allow revision-date to use the old security_timestamp. With keys, that would replace the exception
+        // a key rotation left, which keeps the sessions.
+        (!has_keys).then(|| vec![String::from("revision_date")]),
         conn,
     )
     .await?;
@@ -829,6 +850,7 @@ async fn set_initial_password(
 
     // Accepts without the invitation token, so only the ids `SSO_ONLY` invitation links carry (`mail::send_invite`)
     if accept_invitation
+        && !has_keys
         && let Some(identifier) = data.org_identifier
         && CONFIG.sso_enabled()
         && CONFIG.sso_only()
@@ -846,7 +868,9 @@ async fn set_initial_password(
         accept_org_invite(&user, membership, None, conn).await?;
     }
 
-    if CONFIG.mail_enabled() {
+    if has_keys {
+        // Neither new nor invited
+    } else if CONFIG.mail_enabled() {
         mail::send_welcome(&user.email.to_lowercase()).await?;
     } else if accept_invitation {
         Membership::accept_user_invitations(&user.uuid, conn).await?;
@@ -854,11 +878,150 @@ async fn set_initial_password(
 
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
 
-    // The key pair first, as in a rotation: if saving the user then fails, the password isn't set either
-    if let Some(account_keys) = account_keys {
-        account_keys.save_signature_key_pair(&user.uuid, conn).await?;
+    // All or nothing, and of two requests only one succeeds
+    let stamp = user.security_stamp.clone();
+    conn.transaction(async || {
+        if !user.save_first_password(has_keys, &stamp, conn).await? {
+            err!("The account was changed in the meantime, try again.")
+        }
+        match account_keys {
+            Some(account_keys) => account_keys.save_signature_key_pair(&user.uuid, conn).await,
+            None => Ok(()),
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SsoJitProvisionFinishTrustedDeviceData {
+    keys: PostKeysData,
+    organization_id: OrganizationId,
+    account_recovery_key: Option<String>,
+    device_keys: Option<DeviceKeysData>,
+    accept_organization_invite: bool,
+}
+
+/// Sets up an account without a master password at once, for which the clients otherwise use `post_keys`,
+/// `put_reset_password_enrollment` and `put_device_keys`.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/Auth/UserFeatures/DeviceTrust/FinishSsoJitProvisionTrustedDeviceCommand.cs>
+#[post("/sso-jit-provision-finish/trusted-device", data = "<data>")]
+async fn post_sso_jit_provision_finish_trusted_device(
+    data: Json<SsoJitProvisionFinishTrustedDeviceData>,
+    headers: Headers,
+    conn: DbConn,
+) -> EmptyResult {
+    let data = data.into_inner();
+    let Headers {
+        mut user,
+        mut device,
+        ip,
+        ..
+    } = headers;
+
+    if !user.is_invited() {
+        err!("User has existing keypair")
     }
-    user.save(conn).await
+    let account_keys = data.keys.validate(&mut user)?;
+    if let Some(device_keys) = data.device_keys {
+        device_keys.set_on(&mut device)?;
+    }
+    // Upstream leaves the invitation open for its open invite links, which Vaultwarden doesn't have
+    if !data.accept_organization_invite {
+        err!("Without a master password, the invitation of the organization has to be accepted.")
+    }
+    let reset_password_key = required(data.account_recovery_key, "AccountRecoveryKey")?;
+    let Some(member) = Membership::find_in_trusted_device_organization(&user.uuid, &conn)
+        .await
+        .filter(|member| member.org_uuid == data.organization_id)
+    else {
+        err!("Organization does not use trusted device encryption.")
+    };
+
+    let invited = member.has_status(MembershipStatus::Invited);
+    let member = conn
+        .transaction(async || {
+            save_first_account_keys(&account_keys, &mut user, &conn).await?;
+            if device.is_trusted() && !device.save_trust_keys(&conn).await? {
+                err!("No device found")
+            }
+            save_onboarding_enrollment(member, reset_password_key, &conn).await
+        })
+        .await?;
+
+    let event_type = EventType::OrganizationUserResetPasswordEnroll;
+    log_event(event_type, &member.uuid, &member.org_uuid, &user.uuid, device.atype, &ip.ip, &conn).await;
+    if invited {
+        send_org_invite_accepted(&user, member, &conn).await;
+    }
+
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTdeOffboardingPasswordData {
+    master_password_hint: Option<String>,
+    authentication_data: Option<AuthenticationData>,
+    unlock_data: Option<UnlockData>,
+
+    // Outdated values, might still be used by older clients
+    new_master_password_hash: Option<String>,
+    key: Option<String>,
+}
+
+/// Sets the master password of an account that was set up with trusted devices, after these were turned off.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/Auth/UserFeatures/TdeOffboardingPassword/TdeOffboardingPasswordCommand.cs>
+#[put("/accounts/update-tde-offboarding-password", data = "<data>")]
+async fn put_update_tde_offboarding_password(
+    data: Json<UpdateTdeOffboardingPasswordData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    let data = data.into_inner();
+    let mut user = headers.user;
+
+    if !user.password_hash.is_empty() {
+        err!("User already has a master password.")
+    }
+    if user.private_key.is_none() || !CONFIG.sso_enabled() || CONFIG.sso_trusted_device_encryption() {
+        err!("Organization SSO Member Decryption Type is not Master Password.")
+    }
+    // Only a trusted device has the user key for the new password, and the clients only ask for one there
+    if !headers.device.is_trusted() {
+        err!("The master password can only be set on a trusted device.")
+    }
+    validate_max_length(data.master_password_hint.as_deref().unwrap_or_default(), 50, "MasterPasswordHint")?;
+    user.password_hint = clean_password_hint(data.master_password_hint.as_ref());
+    enforce_password_hint_setting(user.password_hint.as_ref())?;
+
+    let (password_hash, key) = if let (Some(authentication_data), Some(unlock_data)) =
+        (data.authentication_data, data.unlock_data)
+    {
+        authentication_data.check(&user, &unlock_data)?;
+        validate_key_id_unchanged(&user, unlock_data.contained_key_id.as_ref())?;
+        set_kdf_data(&mut user, &unlock_data.kdf)?;
+        (Some(authentication_data.master_password_authentication_hash), Some(unlock_data.master_key_wrapped_user_key))
+    } else {
+        (data.new_master_password_hash, data.key)
+    };
+    let password_hash = required(password_hash, "NewMasterPasswordHash")?;
+    let key = required(key, "Key")?;
+
+    let stamp = user.security_stamp.clone();
+    user.set_password(&password_hash, Some(key), true, None, &conn).await?;
+    if !user.save_first_password(true, &stamp, &conn).await? {
+        err!("The account was changed in the meantime, try again.")
+    }
+
+    log_user_event(EventType::UserTdeOffboardingPasswordSet, &user.uuid, headers.device.atype, &headers.ip.ip, &conn)
+        .await;
+    nt.send_logout(&user, None, &conn).await;
+
+    Ok(())
 }
 
 #[get("/accounts/profile")]
@@ -891,7 +1054,7 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
     let mut user = headers.user;
     user.name = data.name;
 
-    user.save(&conn).await?;
+    user.save_settings(&conn).await?;
     Ok(Json(user.to_json(&conn).await))
 }
 
@@ -917,7 +1080,7 @@ async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: DbConn) -> J
     let mut user = headers.user;
     user.avatar_color = data.avatar_color;
 
-    user.save(&conn).await?;
+    user.save_settings(&conn).await?;
     Ok(Json(user.to_json(&conn).await))
 }
 
@@ -978,45 +1141,49 @@ struct PostKeysData {
     user_key_id: Option<KeyId>,
 }
 
-#[post("/accounts/keys", data = "<data>")]
-async fn post_keys(data: Json<PostKeysData>, headers: Headers, conn: DbConn) -> JsonResult {
-    let data: PostKeysData = data.into_inner();
+impl PostKeysData {
+    /// Checks the keys, and sets the id of the user key on the user.
+    ///
+    /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Auth/Models/Api/Request/Accounts/KeysRequestModel.cs#L11-L19>
+    fn validate(self, user: &mut User) -> ApiResult<ValidatedAccountKeys> {
+        let public_key = required(self.public_key, "PublicKey")?;
+        let encrypted_private_key = required(self.encrypted_private_key, "EncryptedPrivateKey")?;
 
-    let mut user = headers.user;
+        // `accountKeys` supersedes the flat keys when both are sent
+        let Some(account_keys) = self.account_keys else {
+            return Ok(KeysData {
+                encrypted_private_key,
+                public_key,
+            }
+            .into());
+        };
+        let account_keys = account_keys.validate()?;
+        if !account_keys.is_v2() {
+            err!("AccountKeys are only supported for V2 encryption.")
+        }
+        // A client that predates key ids sends none, and reports it later through `user-key-id`
+        if self.user_key_id.is_some() {
+            user.key_id = self.user_key_id;
+        }
+        Ok(account_keys)
+    }
+}
 
-    // Only for an account without keys, replacing them is what a key rotation does
-    if user.private_key.is_some() || user.public_key.is_some() {
+/// Sets the keys of an account that has none, in `conn.transaction()`, so that of two requests only one succeeds and
+/// the keys always belong together. Replacing them is what a key rotation does.
+async fn save_first_account_keys(account_keys: &ValidatedAccountKeys, user: &mut User, conn: &DbConn) -> EmptyResult {
+    account_keys.apply(user)?;
+    if !user.save_first_keys(conn).await? {
         err!("User has existing keypair")
     }
+    account_keys.save_signature_key_pair(&user.uuid, conn).await
+}
 
-    // Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Auth/Models/Api/Request/Accounts/KeysRequestModel.cs#L11-L19>
-    let public_key = required(data.public_key, "PublicKey")?;
-    let encrypted_private_key = required(data.encrypted_private_key, "EncryptedPrivateKey")?;
-
-    // `accountKeys` supersedes the flat keys when both are sent
-    let account_keys = match data.account_keys {
-        Some(account_keys) => {
-            let account_keys = account_keys.validate()?;
-            if !account_keys.is_v2() {
-                err!("AccountKeys are only supported for V2 encryption.")
-            }
-            // A client that predates key ids sends none, and reports it later through `user-key-id`
-            if data.user_key_id.is_some() {
-                user.key_id = data.user_key_id;
-            }
-            account_keys
-        }
-        None => KeysData {
-            encrypted_private_key,
-            public_key,
-        }
-        .into(),
-    };
-
-    account_keys.apply(&mut user)?;
-    // The key pair first, as in a rotation: if saving the user then fails, the account stays without keys
-    account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
-    user.save(&conn).await?;
+#[post("/accounts/keys", data = "<data>")]
+async fn post_keys(data: Json<PostKeysData>, headers: Headers, conn: DbConn) -> JsonResult {
+    let mut user = headers.user;
+    let account_keys = data.into_inner().validate(&mut user)?;
+    conn.transaction(async || save_first_account_keys(&account_keys, &mut user, &conn).await).await?;
 
     Ok(Json(json!({
         "key": (!user.akey.is_empty()).then_some(&user.akey),
@@ -1062,7 +1229,7 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
                 err!("Invalid master password salt")
             }
 
-            validate_key_id_unchanged(&user, &unlock_data)?;
+            validate_key_id_unchanged(&user, unlock_data.contained_key_id.as_ref())?;
 
             (authentication_data.master_password_authentication_hash, unlock_data.master_key_wrapped_user_key)
         } else if let (Some(new_master_password_hash), Some(new_key)) = (data.new_master_password_hash, data.key) {
@@ -1090,7 +1257,7 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     )
     .await?;
 
-    let save_result = user.save(&conn).await;
+    let save_result = user.save_password(&conn).await;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1172,8 +1339,8 @@ pub(super) struct UnlockData {
 /// A password or KDF change keeps the user key, so its key id must be the current one, when both are known.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/KeyManagement/Models/Data/MasterPasswordUnlockData.cs#L27-L47>
-fn validate_key_id_unchanged(user: &User, unlock_data: &UnlockData) -> EmptyResult {
-    if let (Some(current), Some(contained)) = (&user.key_id, &unlock_data.contained_key_id)
+fn validate_key_id_unchanged(user: &User, contained_key_id: Option<&KeyId>) -> EmptyResult {
+    if let (Some(current), Some(contained)) = (&user.key_id, contained_key_id)
         && current != contained
     {
         err!("Invalid user key sent in master-password unlock data.")
@@ -1210,7 +1377,7 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
 
     data.authentication_data.check(&headers.user, &data.unlock_data)?;
 
-    validate_key_id_unchanged(&headers.user, &data.unlock_data)?;
+    validate_key_id_unchanged(&headers.user, data.unlock_data.contained_key_id.as_ref())?;
 
     let mut user = headers.user;
 
@@ -1224,7 +1391,7 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
         &conn,
     )
     .await?;
-    user.save(&conn).await?;
+    user.save_password(&conn).await?;
 
     nt.send_logout_with_reason(&user, None, Some(LogOutReason::KdfChange), &conn).await;
     nt.send_user_update(UpdateType::SyncSettings, &user, None, &conn).await;
@@ -1717,8 +1884,8 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     .await
 }
 
-/// Both rotation endpoints: every check first, then the re-encrypted data and the new keys are saved.
-async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+/// Both rotation endpoints: every check first, then the re-encrypted data and the new keys are saved together.
+async fn rotate_account(data: RotateData, mut headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     let user_id = &headers.user.uuid;
     let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;
     let existing_devices = Device::find_by_user(user_id, &conn).await;
@@ -1800,108 +1967,125 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
         }
     }
 
-    // TODO: Ideally we'd do everything after this point in a single transaction.
-
-    // Update folder data, ignoring ids that aren't the user's, like upstream
-    for folder_data in data.account_data.folders {
-        // Skip `null` folder id entries.
-        // See: https://github.com/bitwarden/clients/issues/8453
-        if let Some(saved_folder) = folder_data.id.and_then(|id| existing_folders.iter_mut().find(|f| f.uuid == id)) {
-            saved_folder.name = folder_data.name;
-            saved_folder.save(&conn).await?;
-        }
-    }
-
-    // Like upstream, the unlock data below comes from the first entry for each, as checked above
-    for saved_emergency_access in &mut existing_emergency_access {
-        if let Some(emergency_access_data) =
-            data.unlock_data.emergency_access_unlock_data.iter().find(|ea| ea.id == saved_emergency_access.uuid)
-        {
-            saved_emergency_access.key_encrypted.clone_from(&emergency_access_data.key_encrypted);
-            saved_emergency_access.save(&conn).await?;
-        }
-    }
-
-    for membership in &mut existing_memberships {
-        if let Some(reset_password_data) = data
-            .unlock_data
-            .organization_account_recovery_unlock_data
-            .iter()
-            .find(|rp| rp.organization_id == membership.org_uuid)
-        {
-            if !is_upgrade {
-                membership.reset_password_key.clone_from(&reset_password_data.reset_password_key);
-            }
-            membership.v2_upgrade_token.clone_from(&upgrade_token);
-            membership.save(&conn).await?;
-        }
-    }
-
-    for (passkey, encrypted_user_key, encrypted_public_key) in rotated_passkeys {
-        passkey.rotate_keys(encrypted_user_key, encrypted_public_key, &conn).await?;
-    }
-
-    // Update device
-    let mut device_updates: HashMap<DeviceId, UpdateDeviceKeysData> =
-        data.unlock_data.device_key_unlock_data.into_iter().map(|d| (d.device_id.clone(), d)).collect();
-    for mut device in existing_devices.into_iter().filter(Device::is_trusted) {
-        if let Some(update) = device_updates.remove(&device.uuid) {
-            device.encrypted_public_key = Some(update.encrypted_public_key);
-            device.encrypted_user_key = Some(update.encrypted_user_key);
-            device.save(true, &conn).await?;
-        }
-    }
-
-    // Update send data
-    for send_data in data.account_data.sends {
-        if let Some(send) = send_data.id.as_ref().and_then(|id| existing_sends.iter_mut().find(|s| &s.uuid == id)) {
-            // Like upstream, only the key changes on rotation
-            send.akey = send_data.key;
-            send.save(&conn).await?;
-        }
-    }
-
-    // Update cipher data
-    for cipher_data in data.account_data.ciphers {
-        if cipher_data.organization_id.is_none()
-            && let Some(saved_cipher) =
-                cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter_mut().find(|c| &c.uuid == id))
-        {
-            // No cipher pushes: the other sessions still hold the old user key
-            rotate_cipher_data(saved_cipher, cipher_data, &headers, &conn, &nt).await?;
-        }
-    }
-
     // Update user data
-    let mut user = headers.user;
-    user.v2_upgrade_token = upgrade_token;
+    let user = &mut headers.user;
+    user.v2_upgrade_token.clone_from(&upgrade_token);
 
-    data.account_keys.apply(&mut user)?;
+    data.account_keys.apply(user)?;
     // The old id names a key that no longer exists, so it is replaced even when the new key has none.
     user.key_id = data.new_user_key_id;
 
     user.akey = data.wrapped_user_key;
+    let has_new_password = data.new_password.is_some();
     if let Some((new_password_hash, new_password_hint)) = data.new_password {
-        // A password change ends every session, as `/accounts/password` does
         user.password_hint = new_password_hint;
-        user.set_password(&new_password_hash, None, true, None, &conn).await?;
-    } else if !is_upgrade {
-        // An upgrade keeps the sessions alive, see `is_upgrade` above
-        user.reset_security_stamp_after_key_rotation(&conn).await?;
+        user.set_password(&new_password_hash, None, false, None, &conn).await?;
     }
 
-    // The key pair first, so that a v2 account is never saved without one. The data above is already re-encrypted by
-    // now, and for an account that was already v2 so is the signing key saved here, so a failure in either save
-    // leaves them under a key that isn't stored (see the TODO before the first write).
-    data.account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
-    user.save(&conn).await?;
+    // Like upstream, all or nothing. Halfway through, the organization and the trusted devices would already hold the new
+    // user key, while the data still needs the old one, which an account without a master password has nowhere else.
+    //
+    // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Infrastructure.Dapper/Repositories/UserRepository.cs#L292-L325>
+    let headers = conn
+        .transaction(async || {
+            // Like upstream, the user comes first: whatever changes the account meanwhile waits for this row, and is
+            // then saved on top of the new keys.
+            let user = &mut headers.user;
+            user.save(&conn).await?;
+            data.account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
+
+            if has_new_password {
+                // A password change ends every session, as `/accounts/password` does
+                user.reset_security_stamp(&conn).await?;
+                user.save_access(&conn).await?;
+            } else if !is_upgrade {
+                // An upgrade keeps the sessions alive, see `is_upgrade` above
+                user.reset_security_stamp_after_key_rotation(&conn).await?;
+                user.save_access(&conn).await?;
+            }
+
+            // Update folder data, ignoring ids that aren't the user's, like upstream
+            for folder_data in data.account_data.folders {
+                // Skip `null` folder id entries.
+                // See: https://github.com/bitwarden/clients/issues/8453
+                if let Some(saved_folder) =
+                    folder_data.id.and_then(|id| existing_folders.iter_mut().find(|f| f.uuid == id))
+                {
+                    saved_folder.name = folder_data.name;
+                    saved_folder.save(&conn).await?;
+                }
+            }
+
+            // Like upstream, the unlock data below comes from the first entry for each, as checked above
+            for saved_emergency_access in &mut existing_emergency_access {
+                if let Some(emergency_access_data) =
+                    data.unlock_data.emergency_access_unlock_data.iter().find(|ea| ea.id == saved_emergency_access.uuid)
+                {
+                    saved_emergency_access.key_encrypted.clone_from(&emergency_access_data.key_encrypted);
+                    saved_emergency_access.save_key(&conn).await?;
+                }
+            }
+
+            for membership in &mut existing_memberships {
+                if let Some(reset_password_data) = data
+                    .unlock_data
+                    .organization_account_recovery_unlock_data
+                    .iter()
+                    .find(|rp| rp.organization_id == membership.org_uuid)
+                {
+                    if !is_upgrade {
+                        membership.reset_password_key.clone_from(&reset_password_data.reset_password_key);
+                    }
+                    membership.v2_upgrade_token.clone_from(&upgrade_token);
+                    membership.rotate_recovery_key(&conn).await?;
+                }
+            }
+
+            for (passkey, encrypted_user_key, encrypted_public_key) in rotated_passkeys {
+                passkey.rotate_keys(encrypted_user_key, encrypted_public_key, &conn).await?;
+            }
+
+            // Update device
+            for device in existing_devices.iter().filter(|d| d.is_trusted()) {
+                if let Some(update) =
+                    data.unlock_data.device_key_unlock_data.iter().find(|d| d.device_id == device.uuid)
+                {
+                    device.rotate_trust_keys(&update.encrypted_user_key, &update.encrypted_public_key, &conn).await?;
+                }
+            }
+
+            // Update send data
+            for send_data in data.account_data.sends {
+                if let Some(send) =
+                    send_data.id.as_ref().and_then(|id| existing_sends.iter_mut().find(|s| &s.uuid == id))
+                {
+                    // Like upstream, only the key changes on rotation
+                    send.akey = send_data.key;
+                    send.save(&conn).await?;
+                }
+            }
+
+            // Update cipher data
+            for cipher_data in data.account_data.ciphers {
+                if cipher_data.organization_id.is_none()
+                    && let Some(saved_cipher) =
+                        cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter_mut().find(|c| &c.uuid == id))
+                {
+                    // No cipher pushes: the other sessions still hold the old user key
+                    rotate_cipher_data(saved_cipher, cipher_data, &headers, &conn, &nt).await?;
+                }
+            }
+
+            Ok(headers)
+        })
+        .await?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
     // Adding the device uuid will prevent this.
     // On an upgrade, the reason lets clients sync instead
     let reason = is_upgrade.then_some(LogOutReason::KeyRotation);
-    nt.send_logout_with_reason(&user, Some(&headers.device), reason, &conn).await;
+    nt.send_logout_with_reason(&headers.user, Some(&headers.device), reason, &conn).await;
 
     Ok(())
 }
@@ -1947,7 +2131,20 @@ async fn post_rotate_user_keys(
             validate_contained_key_id(unlock_data.contained_key_id.as_ref(), data.new_user_key_id.as_ref())?;
             unlock_data.master_key_wrapped_user_key
         }
-        Some(UnlockMethod::Tde) => err!("Trusted device encryption is not supported"),
+        Some(UnlockMethod::Tde) => {
+            if data.unlock_method_data.master_password_unlock_data.is_some()
+                || data.unlock_method_data.key_connector_key_wrapped_user_key.is_some()
+            {
+                err!(
+                    "Invalid Tde unlock method request, MasterPasswordUnlockData must be null and KeyConnectorKeyWrappedUserKey must be null"
+                )
+            }
+            // Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/KeyManagement/UserKey/Models/Data/TdeRotateUserAccountKeysData.cs>
+            if !headers.user.password_hash.is_empty() || !headers.user.akey.is_empty() {
+                err!("User is in an invalid state for TDE key rotation.")
+            }
+            String::new()
+        }
         Some(UnlockMethod::KeyConnector) => err!("Key connector is not supported"),
         None => err!("Unrecognized unlock method"),
     };
@@ -1977,14 +2174,13 @@ struct KeyIdData {
 
 #[post("/accounts/key-management/user-key-id", data = "<data>")]
 async fn post_user_key(data: Json<KeyIdData>, headers: Headers, conn: DbConn) -> EmptyResult {
-    let mut user = headers.user;
+    let user = headers.user;
     // Only a backfill for accounts that have none. Afterwards the id changes with the key, in a rotation.
-    if user.key_id.is_some() {
+    if user.key_id.is_some() || !user.set_key_id_if_absent(&data.into_inner().user_key_id, &conn).await? {
         err!("User key id is already set.")
     }
 
-    user.key_id = Some(data.into_inner().user_key_id);
-    user.save(&conn).await
+    Ok(())
 }
 
 #[post("/accounts/security-stamp", data = "<data>")]
@@ -1995,11 +2191,11 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     data.validate(&mut user, &conn).await?;
 
     user.reset_security_stamp(&conn).await?;
-    let save_result = user.save(&conn).await;
+    let save_result = user.save_access(&conn).await;
 
     nt.send_logout(&user, None, &conn).await;
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
+    Device::delete_all_with_sessions(&user, &conn).await?;
 
     save_result
 }
@@ -2027,7 +2223,7 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
     if let Some(existing_user) = User::find_by_mail(&data.new_email, &conn).await {
         if CONFIG.mail_enabled() {
             // check if existing_user has already registered
-            if existing_user.password_hash.is_empty() {
+            if existing_user.is_invited() {
                 // inform an invited user about how to delete their temporary account if the
                 // request was done intentionally and they want to update their mail address
                 if let Err(e) = mail::send_change_email_invited(&data.new_email, &user.email).await {
@@ -2063,7 +2259,7 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
 
     user.email_new = Some(data.new_email);
     user.email_new_token = Some(token);
-    user.save(&conn).await
+    user.save_settings(&conn).await
 }
 
 #[derive(Deserialize)]
@@ -2122,7 +2318,7 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
 
     user.set_password(&data.new_master_password_hash, Some(data.key), true, None, &conn).await?;
 
-    let save_result = user.save(&conn).await;
+    let save_result = user.save_password(&conn).await;
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -2168,7 +2364,7 @@ async fn post_verify_email_token(data: Json<VerifyEmailTokenData>, conn: DbConn)
     user.verified_at = Some(Utc::now().naive_utc());
     user.last_verifying_at = None;
     user.login_verify_count = 0;
-    if let Err(e) = user.save(&conn).await {
+    if let Err(e) = user.save_settings(&conn).await {
         error!("Error saving email verification: {e:#?}");
     }
 
@@ -2400,7 +2596,7 @@ async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: He
 
     if rotate || user.api_key.is_none() {
         user.api_key = Some(crypto::generate_api_key());
-        user.save(&conn).await.expect("Error saving API key");
+        user.save_settings(&conn).await.expect("Error saving API key");
     }
 
     Ok(Json(json!({
@@ -2475,7 +2671,8 @@ impl<'r> FromRequest<'r> for KnownDevice {
 #[get("/devices")]
 async fn get_all_devices(headers: Headers, conn: DbConn) -> JsonResult {
     let devices = Device::find_with_auth_request_by_user(&headers.user.uuid, &conn).await;
-    let devices = devices.iter().map(DeviceWithAuthRequest::to_json).collect::<Vec<Value>>();
+    let devices =
+        devices.iter().filter(|d| d.device.active).map(DeviceWithAuthRequest::to_json).collect::<Vec<Value>>();
 
     Ok(Json(json!({
         "data": devices,
@@ -2487,7 +2684,7 @@ async fn get_all_devices(headers: Headers, conn: DbConn) -> JsonResult {
 /// Reported by a client that still holds a device key but did not get any keys back from us.
 #[post("/devices/lost-trust")]
 async fn post_device_lost_trust(headers: Headers, conn: DbConn) -> EmptyResult {
-    let mut device = headers.device;
+    let device = headers.device;
 
     warn!(
         "Device {} ({}) of user {} still holds a device key, but has no trusted device keys on the server",
@@ -2497,9 +2694,7 @@ async fn post_device_lost_trust(headers: Headers, conn: DbConn) -> EmptyResult {
     );
 
     // Still ensure that it's the case.
-    if device.lost_trust() {
-        device.save(true, &conn).await?;
-    }
+    Device::untrust(&device.uuid, &headers.user.uuid, &conn).await?;
 
     Ok(())
 }
@@ -2512,20 +2707,13 @@ struct DevicesUntrusted {
 
 #[post("/devices/untrust", data = "<data>")]
 async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, conn: DbConn) -> EmptyResult {
-    let untrusted = data.into_inner();
-    if !untrusted.devices.is_empty() {
-        for device_id in untrusted.devices {
-            if let Some(mut device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await {
-                if device.lost_trust() {
-                    device.save(true, &conn).await?;
-                }
-            } else {
-                warn!(
-                    "Cannot find device {} of user {} to untrust",
-                    device_id.to_string().escape_debug(),
-                    headers.user.email
-                );
-            }
+    for device_id in data.into_inner().devices {
+        if !Device::untrust(&device_id, &headers.user.uuid, &conn).await? {
+            warn!(
+                "Cannot find device {} of user {} to untrust",
+                device_id.to_string().escape_debug(),
+                headers.user.email
+            );
         }
     }
 
@@ -2569,7 +2757,7 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
     }
 
     device.push_token = Some(token);
-    if let Err(e) = device.save(true, &conn).await {
+    if let Err(e) = device.save(&conn).await {
         err!(format!("An error occurred while trying to save the device push token: {e}"));
     }
 
@@ -2622,6 +2810,19 @@ struct DeviceKeysData {
     encrypted_private_key: String,
 }
 
+impl DeviceKeysData {
+    fn set_on(self, device: &mut Device) -> EmptyResult {
+        if let Err(err) = self.validate() {
+            err_code!(format!("Unprocessable request: {:?}", err), Status::UnprocessableEntity.code);
+        }
+
+        device.encrypted_user_key = Some(self.encrypted_user_key);
+        device.encrypted_public_key = Some(self.encrypted_public_key);
+        device.encrypted_private_key = Some(self.encrypted_private_key);
+        Ok(())
+    }
+}
+
 // https://github.com/bitwarden/server/blob/v2026.3.1/src/Api/Controllers/DevicesController.cs
 #[put("/devices/<device_id>/keys", data = "<data>")]
 async fn put_device_keys(
@@ -2633,20 +2834,42 @@ async fn put_device_keys(
     if headers.device.uuid != device_id {
         err!("No device found");
     }
-
-    let mut device = headers.device;
-    let data = data.into_inner();
-
-    if let Err(err) = data.validate() {
-        err_code!(format!("Unprocessable request: {:?}", err), Status::UnprocessableEntity.code);
+    // Once they are turned off, a trusted device may set the master password of an account without one
+    if headers.user.password_hash.is_empty() && !CONFIG.sso_trusted_device_encryption() {
+        err!("Trusted device encryption is not enabled.")
     }
 
-    device.encrypted_user_key = Some(data.encrypted_user_key);
-    device.encrypted_public_key = Some(data.encrypted_public_key);
-    device.encrypted_private_key = Some(data.encrypted_private_key);
-    device.save(true, &conn).await?;
+    let mut device = headers.device;
+    data.into_inner().set_on(&mut device)?;
+    if !device.save_trust_keys(&conn).await? {
+        err!("No device found");
+    }
 
     Ok(Json(device.to_json()))
+}
+
+/// Like upstream, this keeps the device, inactive and without its keys. Its session and its login requests go on.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/Services/Implementations/DeviceService.cs>
+#[post("/devices/<device_id>/deactivate")]
+async fn post_deactivate_device(device_id: DeviceId, headers: Headers, conn: DbConn) -> EmptyResult {
+    let Some(device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await else {
+        err_code!("Resource not found.", "No device found", Status::NotFound.code);
+    };
+    if !device.active {
+        return Ok(());
+    }
+    device.deactivate(&conn).await?;
+
+    if let Err(e) = unregister_push_device(device.push_uuid.as_ref()).await {
+        error!("An error occurred while unregistering the removed device from push notifications: {e}");
+    }
+    Ok(())
+}
+
+#[delete("/devices/<device_id>")]
+async fn delete_device(device_id: DeviceId, headers: Headers, conn: DbConn) -> EmptyResult {
+    post_deactivate_device(device_id, headers, conn).await
 }
 
 #[get("/tasks")]
@@ -2714,11 +2937,12 @@ async fn post_auth_request(
     Ok(Json(auth_request.to_json()))
 }
 
+// The clients take a 404 as a request that ran out, and any other error as a failure
 #[get("/auth-requests/<auth_request_id>")]
 async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn: DbConn) -> JsonResult {
     let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
     else {
-        err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
+        err_code!("AuthRequest doesn't exist", "Record not found or user uuid does not match", Status::NotFound.code)
     };
 
     Ok(Json(auth_request.to_json()))
@@ -2743,9 +2967,15 @@ async fn put_auth_request(
     nt: Notify<'_>,
 ) -> JsonResult {
     let data = data.into_inner();
-    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
+    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn)
+        .await
+        .filter(|auth_request| !auth_request.is_expired() && auth_request.organization_uuid.is_none())
     else {
-        err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
+        err_code!(
+            "AuthRequest doesn't exist",
+            "Record not found, expired or an admin approval, or user uuid does not match",
+            Status::NotFound.code
+        )
     };
 
     if headers.device.uuid != data.device_identifier {
@@ -2756,16 +2986,33 @@ async fn put_auth_request(
         err!("An authentication request with the same device already exists")
     }
 
-    // Set the date now so that the response returns it
-    auth_request.response_date = Some(Utc::now().naive_utc());
+    // Like upstream, only the newest request of a device can be approved
+    // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Api/Auth/Controllers/AuthRequestsController.cs>
+    if data.request_approved
+        && AuthRequest::find_by_user_and_requested_device(
+            &auth_request.user_uuid,
+            &auth_request.request_device_identifier,
+            &conn,
+        )
+        .await
+        .is_none_or(|newest| newest.uuid != auth_request.uuid)
+    {
+        err!("This request is no longer valid. Make sure to approve the most recent request.")
+    }
 
+    // Like upstream, a denial is kept too: the device that asked only learns about it from the request
+    auth_request.approved = Some(data.request_approved);
+    auth_request.response_date = Some(Utc::now().naive_utc());
+    auth_request.response_device_id = Some(data.device_identifier);
     if data.request_approved {
-        auth_request.approved = Some(data.request_approved);
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
-        auth_request.response_device_id = Some(data.device_identifier.clone());
-        auth_request.save(&conn).await?;
+    }
+    if !auth_request.save_answer(&conn).await? {
+        err!("An authentication request with the same device already exists")
+    }
 
+    if data.request_approved {
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
 
@@ -2778,8 +3025,6 @@ async fn put_auth_request(
         )
         .await;
     } else {
-        // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,
@@ -2803,14 +3048,18 @@ async fn get_auth_request_response(
     crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
 
     let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await else {
-        err!("AuthRequest doesn't exist", "User not found")
+        err_code!("AuthRequest doesn't exist", "Record not found", Status::NotFound.code)
     };
 
-    if auth_request.device_type != client_headers.device_type
-        || auth_request.request_ip != client_headers.ip.ip.to_string()
+    // An admin approval can take days, in which a phone also changes its IP
+    let ip_matches =
+        auth_request.organization_uuid.is_some() || auth_request.request_ip == client_headers.ip.ip.to_string();
+    if auth_request.is_expired()
+        || auth_request.device_type != client_headers.device_type
+        || !ip_matches
         || !auth_request.check_access_code(code)
     {
-        err!("AuthRequest doesn't exist", "Invalid device, IP or code")
+        err_code!("AuthRequest doesn't exist", "Expired, or invalid device, IP or code", Status::NotFound.code)
     }
 
     Ok(Json(auth_request.to_json()))
@@ -2825,12 +3074,12 @@ async fn get_auth_requests(headers: Headers, conn: DbConn) -> JsonResult {
 
 #[get("/auth-requests/pending")]
 async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult {
-    let auth_requests = AuthRequest::find_by_user(&headers.user.uuid, &conn).await;
+    let devices = Device::find_with_auth_request_by_user(&headers.user.uuid, &conn).await;
 
     Ok(Json(json!({
-        "data": auth_requests
+        "data": devices
             .iter()
-            .filter(|request| request.approved.is_none())
+            .filter_map(|device| device.pending_auth_request.as_ref())
             .map(AuthRequest::to_json)
             .collect::<Vec<Value>>(),
         "continuationToken": null,
