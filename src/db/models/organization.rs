@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn,
         schema::{
@@ -73,6 +73,10 @@ pub struct Membership {
     pub akey: String,
     pub status: i32,
     pub atype: i32,
+    /// The user key for account recovery. Only dedicated updates write it and `v2_upgrade_token` (`save_own_choice`,
+    /// `rotate_recovery_key` and `apply_v2_upgrade`). `save` leaves them alone, so a copy read earlier can't bring back
+    /// the key from before a rotation.
+    #[diesel(skip_update)]
     pub reset_password_key: Option<String>,
     pub external_id: Option<String>,
 
@@ -89,6 +93,7 @@ pub struct Membership {
     manage_reset_password: bool,
 
     /// The user's v2 upgrade token, for the org to unwrap the v2 user key after an upgrade. Opaque to us.
+    #[diesel(skip_update)]
     pub v2_upgrade_token: Option<String>,
 }
 
@@ -1097,6 +1102,43 @@ impl Membership {
         }
     }
 
+    /// Saves what the members decide themselves: to accept the invitation, and to enroll in account recovery. Returns
+    /// false, and saves nothing, when the membership doesn't have the given status any more, so that it neither undoes
+    /// a revocation nor brings back a removed member.
+    pub async fn save_own_choice(&self, previous_status: i32, conn: &DbConn) -> ApiResult<bool> {
+        User::update_uuid_revision(&self.user_uuid, conn).await;
+
+        conn.run(move |conn| {
+            diesel::update(users_organizations::table)
+                .filter(users_organizations::uuid.eq(&self.uuid))
+                .filter(users_organizations::status.eq(previous_status))
+                .set((
+                    users_organizations::status.eq(self.status),
+                    users_organizations::invited_by_email.eq(&self.invited_by_email),
+                    users_organizations::reset_password_key.eq(&self.reset_password_key),
+                    users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving membership")
+        })
+        .await
+    }
+
+    /// Saves the account recovery key that a rotation wrapped anew, or the upgrade token it left instead.
+    pub async fn rotate_recovery_key(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(users_organizations::table.filter(users_organizations::uuid.eq(&self.uuid)))
+                .set((
+                    users_organizations::reset_password_key.eq(&self.reset_password_key),
+                    users_organizations::v2_upgrade_token.eq(&self.v2_upgrade_token),
+                ))
+                .execute(conn)
+                .map_res("Error saving membership")
+        })
+        .await
+    }
+
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         User::update_uuid_revision(&self.user_uuid, conn).await;
 
@@ -1651,6 +1693,28 @@ impl Membership {
                 .ok()
         })
         .await
+    }
+
+    /// The membership in the organization of `SSO_TRUSTED_DEVICE_ORGANIZATION`, if it can protect an account without
+    /// a master password: its account recovery then holds the only copy of the user key besides the trusted devices.
+    pub async fn find_in_trusted_device_organization(user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        let org_uuid = CONFIG.trusted_device_organization()?.into();
+        let member = Self::find_by_user_and_org(user_uuid, &org_uuid, conn)
+            .await
+            .filter(|m| m.status >= MembershipStatus::Invited as i32)?;
+        let org = Organization::find_by_uuid(&org_uuid, conn).await?;
+
+        (org.public_key.is_some() && OrgPolicy::org_is_reset_password_auto_enroll(&org_uuid, conn).await)
+            .then_some(member)
+    }
+
+    /// Whether the user may recover the accounts of others in an organization. Like upstream, that takes a master
+    /// password, and the clients ask for one.
+    pub async fn user_manages_account_recovery(user_uuid: &UserId, conn: &DbConn) -> bool {
+        Self::find_confirmed_by_user(user_uuid, conn)
+            .await
+            .iter()
+            .any(|m| m.is_owner() || m.is_admin() || m.has_custom_permission(CustomPermission::ManageResetPassword))
     }
 
     pub async fn find_main_user_org(user_uuid: &str, conn: &DbConn) -> Option<Self> {

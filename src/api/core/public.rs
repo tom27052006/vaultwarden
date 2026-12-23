@@ -58,6 +58,28 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
     let org_id = token.0;
     let data = data.into_inner();
 
+    // Like upstream, an import that would remove a member without a master password is refused, before it changes
+    // anything: with the membership, the organization would lose the key that can recover the account.
+    //
+    // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/AdminConsole/OrganizationFeatures/Import/ImportOrganizationUsersAndGroupsCommand.cs#L287-L294>
+    if data.overwrite_existing {
+        for member in Membership::find_by_org(&org_id, &conn).await {
+            if let Some(ref user_external_id) = member.external_id
+                && !data.members.iter().any(|m| m.external_id == *user_external_id)
+                && member.atype != MembershipType::Owner
+                && let Some(user) = User::find_by_uuid(&member.user_uuid, &conn).await
+                && user.password_hash.is_empty()
+                && !user.is_invited()
+                // Listed with another external id, a member only gets that one
+                && !data.members.iter().any(|m| m.email.to_lowercase() == user.email)
+            {
+                err!(
+                    "Sync failed. To proceed, disable the 'Remove and re-add users during next sync' setting and try again."
+                )
+            }
+        }
+    }
+
     // Like upstream, the import never removes Owners, so it doesn't revoke or restore them either.
     for user_data in &data.members {
         let mut user_created: bool = false;
@@ -99,7 +121,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                 user_created = true;
                 new_user
             };
-            let member_status = if CONFIG.mail_enabled() || user.password_hash.is_empty() {
+            let member_status = if CONFIG.mail_enabled() || user.is_invited() {
                 MembershipStatus::Invited as i32
             } else {
                 MembershipStatus::Accepted as i32 // Automatically mark user as accepted if no email invites

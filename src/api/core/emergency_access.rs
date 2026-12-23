@@ -156,6 +156,7 @@ async fn post_emergency_access(
     emergency_access.wait_time_days = data.wait_time_days;
     if data.key_encrypted.is_some() {
         emergency_access.key_encrypted = data.key_encrypted;
+        emergency_access.save_key(&conn).await?;
     }
 
     emergency_access.save(&conn).await?;
@@ -248,7 +249,7 @@ async fn send_invite(data: Json<EmergencyAccessInviteData>, headers: Headers, co
             user.save(&conn).await?;
             (user, true)
         }
-        Some(user) if user.password_hash.is_empty() => (user, true),
+        Some(user) if user.is_invited() => (user, true),
         Some(user) => (user, false),
     };
 
@@ -320,7 +321,7 @@ async fn resend_invite(emer_id: EmergencyAccessId, headers: Headers, conn: DbCon
             &grantor_user.email,
         )
         .await?;
-    } else if !grantee_user.password_hash.is_empty() {
+    } else if !grantee_user.is_invited() {
         // accept the invitation for existing user
         emergency_access.accept_invite(&grantee_user.uuid, &email, &conn).await?;
     } else if CONFIG.invitations_allowed() && Invitation::find_by_mail(&email, &conn).await.is_none() {
@@ -436,6 +437,7 @@ async fn confirm_emergency_access(
         emergency_access.key_encrypted = Some(key);
         emergency_access.email = None;
 
+        emergency_access.save_key(&conn).await?;
         emergency_access.save(&conn).await?;
 
         if CONFIG.mail_enabled() {
@@ -745,7 +747,7 @@ async fn password_emergency_access(
 
     // change grantor_user password
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
-    grantor_user.save(&conn).await?;
+    grantor_user.save_password(&conn).await?;
 
     // Disable TwoFactor providers since they will otherwise block logins
     TwoFactor::delete_all_by_user(&grantor_user.uuid, &conn).await?;

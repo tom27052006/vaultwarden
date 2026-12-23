@@ -118,7 +118,7 @@ async fn generate_recover_code(user: &mut User, conn: &DbConn) {
     if user.totp_recover.is_none() {
         let totp_recover = crypto::encode_random_bytes::<20>(&BASE32);
         user.totp_recover = Some(totp_recover);
-        user.save(conn).await.ok();
+        user.save_settings(conn).await.ok();
     }
 }
 
@@ -182,35 +182,51 @@ pub async fn enforce_2fa_policy_for_org(
     conn: &DbConn,
 ) -> EmptyResult {
     let org = Organization::find_by_uuid(org_id, conn).await.unwrap();
+    let mut without_master_password = false;
+    let mut non_compliant = Vec::new();
     for member in Membership::find_by_org(org_id, conn).await {
         // As in Bitwarden, accepted and confirmed members lose access, except Owners, Admins and the member enabling
         // the policy.
         if (member.has_status(MembershipStatus::Accepted) || member.has_status(MembershipStatus::Confirmed))
             && member.atype < MembershipType::Admin
             && member.user_uuid != *act_user_id
-            && TwoFactor::find_by_user(&member.user_uuid, conn).await.is_empty()
+            && let Some(user) = User::find_by_uuid(&member.user_uuid, conn).await
         {
-            let mut member = member;
-            member.revoke();
-            member.save(conn).await?;
-
-            log_event(
-                EventType::OrganizationUserRevokedTwoFactorNonCompliance,
-                &member.uuid,
-                org_id,
-                act_user_id,
-                device_type,
-                ip,
-                conn,
-            )
-            .await;
-
-            if CONFIG.mail_enabled() {
-                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-                if let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await {
-                    error!("Error sending the 2FA policy removal email: {e:#?}");
-                }
+            without_master_password |= user.password_hash.is_empty();
+            if TwoFactor::find_by_user(&user.uuid, conn).await.is_empty() {
+                non_compliant.push((member, user));
             }
+        }
+    }
+    // As in Bitwarden, nobody is revoked if any of these members has no master password: once revoked, the organization
+    // can't recover their account any more.
+    //
+    // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/AdminConsole/OrganizationFeatures/Policies/PolicyEventHandlers/TwoFactorAuthenticationPolicyEventHandler.cs#L93-L96>
+    if without_master_password && !non_compliant.is_empty() {
+        err!(
+            "Policy could not be enabled. Non-compliant members will lose access to their accounts. Identify members without two-step login from the policies column in the members page."
+        )
+    }
+
+    for (mut member, user) in non_compliant {
+        member.revoke();
+        member.save(conn).await?;
+
+        log_event(
+            EventType::OrganizationUserRevokedTwoFactorNonCompliance,
+            &member.uuid,
+            org_id,
+            act_user_id,
+            device_type,
+            ip,
+            conn,
+        )
+        .await;
+
+        if CONFIG.mail_enabled()
+            && let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await
+        {
+            error!("Error sending the 2FA policy removal email: {e:#?}");
         }
     }
 

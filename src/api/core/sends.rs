@@ -37,6 +37,7 @@ static ANON_PUSH_DEVICE: LazyLock<Device> = LazyLock::new(|| {
         encrypted_private_key: None,
         encrypted_public_key: None,
         encrypted_user_key: None,
+        active: true,
     }
 });
 
@@ -647,7 +648,7 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
     send.emails = None;
     send.auth_type = SendAuthType::None as i32;
     enforce_send_policy(&send, &headers, &conn).await?;
-    send.save(&conn).await?;
+    send.save_auth(&conn).await?;
     nt.send_send_update(
         UpdateType::SyncSendUpdate,
         &send,

@@ -21,6 +21,9 @@ pub struct EmergencyAccess {
     pub grantor_uuid: UserId,
     pub grantee_uuid: Option<UserId>,
     pub email: Option<String>,
+    /// The user key of the grantor. Only `save_key` writes it. `save` leaves it alone, so a copy read earlier can't
+    /// bring back the key from before a rotation.
+    #[diesel(skip_update)]
     pub key_encrypted: Option<String>,
     pub atype: i32,  //EmergencyAccessType
     pub status: i32, //EmergencyAccessStatus
@@ -183,6 +186,16 @@ impl EmergencyAccess {
                     .map_res("Error saving emergency access")
             }
         }
+    }
+
+    pub async fn save_key(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(emergency_access::table.filter(emergency_access::uuid.eq(&self.uuid)))
+                .set(emergency_access::key_encrypted.eq(&self.key_encrypted))
+                .execute(conn)
+                .map_res("Error saving emergency access")
+        })
+        .await
     }
 
     pub async fn update_access_status_and_save(

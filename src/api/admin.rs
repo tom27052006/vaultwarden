@@ -515,10 +515,10 @@ async fn deauth_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Noti
         }
     }
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
+    Device::delete_all_with_sessions(&user, &conn).await?;
     user.reset_security_stamp(&conn).await?;
 
-    user.save(&conn).await
+    user.save_access(&conn).await
 }
 
 #[post("/users/<user_id>/disable", format = "application/json")]
@@ -527,11 +527,11 @@ async fn disable_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Not
     user.reset_security_stamp(&conn).await?;
     user.enabled = false;
 
-    let save_result = user.save(&conn).await;
+    let save_result = user.save_access(&conn).await;
 
     nt.send_logout(&user, None, &conn).await;
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
+    Device::delete_all_with_sessions(&user, &conn).await?;
 
     save_result
 }
@@ -541,7 +541,7 @@ async fn enable_user(user_id: UserId, _token: AdminToken, conn: DbConn) -> Empty
     let mut user = get_user_or_404(&user_id, &conn).await?;
     user.enabled = true;
 
-    user.save(&conn).await
+    user.save_access(&conn).await
 }
 
 #[post("/users/<user_id>/remove-2fa", format = "application/json")]
@@ -551,14 +551,14 @@ async fn remove_2fa(user_id: UserId, token: AdminToken, conn: DbConn) -> EmptyRe
     Device::clear_twofactor_remember_by_user(&user.uuid, &conn).await?;
     two_factor::enforce_2fa_policy(&user, &ACTING_ADMIN_USER.into(), 14, &token.ip.ip, true, &conn).await?;
     user.totp_recover = None;
-    user.save(&conn).await
+    user.save_settings(&conn).await
 }
 
 #[post("/users/<user_id>/invite/resend", format = "application/json")]
 async fn resend_user_invite(user_id: UserId, _token: AdminToken, conn: DbConn) -> EmptyResult {
     if let Some(user) = User::find_by_uuid(&user_id, &conn).await {
         //TODO: replace this with user.status check when it will be available (PR#3397)
-        if !user.password_hash.is_empty() {
+        if !user.is_invited() {
             err_code!("User already accepted invitation", Status::BadRequest.code);
         }
 

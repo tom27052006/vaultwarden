@@ -9,7 +9,10 @@ use crate::{
     api::admin::FAKE_ADMIN_UUID,
     api::{
         ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
-        core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
+        core::{
+            CipherSyncData, CipherSyncType, accept_org_invite, log_event, save_org_invite_acceptance,
+            send_org_invite_accepted, two_factor,
+        },
     },
     auth::{
         AccessImportExportHeaders, AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders,
@@ -211,6 +214,11 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     if !CONFIG.is_org_creation_allowed(&headers.user.email) {
         err!("User not allowed to create organizations")
     }
+    // Its owner could set a master password with nothing but a session, see `set_initial_password()`. Upstream, the
+    // single organization policy that comes with trusted devices keeps these members from creating one.
+    if headers.user.password_hash.is_empty() {
+        err!("You may not create an organization without a master password.")
+    }
     if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
@@ -366,7 +374,15 @@ async fn get_user_collections(headers: Headers, conn: DbConn) -> Json<Value> {
 // The returned `Id` will then be passed to `get_master_password_policy` which will mainly ignore it
 #[get("/organizations/<identifier>/auto-enroll-status")]
 async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn) -> JsonResult {
-    let org = if identifier == FAKE_SSO_IDENTIFIER {
+    // An account without a master password only relies on the organization named for that, whatever the client knows
+    let onboarding = if headers.user.password_hash.is_empty() {
+        Membership::find_in_trusted_device_organization(&headers.user.uuid, &conn).await
+    } else {
+        None
+    };
+    let org = if let Some(member) = onboarding {
+        Organization::find_by_uuid(&member.org_uuid, &conn).await
+    } else if identifier == FAKE_SSO_IDENTIFIER {
         match Membership::find_main_user_org(&headers.user.uuid, &conn).await {
             Some(member) => Organization::find_by_uuid(&member.org_uuid, &conn).await,
             None => None,
@@ -1349,7 +1365,7 @@ async fn send_invite(
                 }
 
                 if !CONFIG.mail_enabled() {
-                    if user.password_hash.is_empty() {
+                    if user.is_invited() {
                         Invitation::new(email).save(&conn).await?;
                     } else {
                         // automatically accept existing users if mail is disabled
@@ -1496,7 +1512,7 @@ async fn reinvite_member_impl(
         err!("User not found.")
     };
 
-    if !CONFIG.invitations_allowed() && user.password_hash.is_empty() {
+    if !CONFIG.invitations_allowed() && user.is_invited() {
         err!("Invitations are not allowed.")
     }
 
@@ -1508,7 +1524,7 @@ async fn reinvite_member_impl(
 
     if CONFIG.mail_enabled() {
         mail::send_invite(&user, org_id.clone(), member.uuid, &org_name, Some(invited_by_email.to_owned())).await?;
-    } else if user.password_hash.is_empty() {
+    } else if user.is_invited() {
         let invitation = Invitation::new(&user.email);
         invitation.save(conn).await?;
     } else {
@@ -2732,6 +2748,15 @@ async fn put_policy(
         }
     }
 
+    // Accounts without a master password depend on it
+    // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/AdminConsole/OrganizationFeatures/Policies/PolicyEventHandlers/ResetPasswordPolicyEventHandler.cs>
+    if pol_type_enum == OrgPolicyType::ResetPassword
+        && CONFIG.trusted_device_organization().is_some_and(|id| id == *org_id)
+        && !(data.enabled && OrgPolicy::is_auto_enroll(data.data.as_ref()))
+    {
+        err!("Trusted device encryption is on and requires this policy.")
+    }
+
     if pol_type_enum == OrgPolicyType::FillAssist {
         let fill_assist_data = match data.data.as_ref() {
             None | Some(Value::Null) => FillAssistPolicyData {
@@ -3802,7 +3827,11 @@ async fn recover_account(
         }
     }
 
-    user.save(&conn).await?;
+    if req.reset_master_password {
+        user.save_password(&conn).await?;
+    } else {
+        user.save_settings(&conn).await?;
+    }
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -4127,7 +4156,7 @@ async fn put_reset_password_enrollment(
     data: Json<OrganizationUserResetPasswordEnrollmentRequest>,
     conn: DbConn,
 ) -> EmptyResult {
-    let mut membership = headers.membership;
+    let membership = headers.membership;
     let mut user = headers.user;
 
     if user_id != user.uuid {
@@ -4143,7 +4172,15 @@ async fn put_reset_password_enrollment(
         err!("Reset password can't be withdrawn due to an enterprise policy");
     }
 
-    if reset_password_key.is_some() {
+    // While an account without a master password is set up, it has nothing to prove it with. Unlike upstream, only its
+    // first enrollment goes without, so that a session alone can't replace the key that protects the account.
+    let onboarding = user.password_hash.is_empty()
+        && user.private_key.is_some()
+        && membership.reset_password_key.is_none()
+        && Membership::find_in_trusted_device_organization(&user.uuid, &conn)
+            .await
+            .is_some_and(|m| m.org_uuid == org_id);
+    if reset_password_key.is_some() && !onboarding {
         PasswordOrOtpData {
             master_password_hash: reset_request.master_password_hash,
             otp: reset_request.otp,
@@ -4152,21 +4189,54 @@ async fn put_reset_password_enrollment(
         .await?;
     }
 
-    membership.reset_password_key = reset_password_key;
-    // A new key already wraps the current user key and a withdrawal leaves none. An upgrade token left from an earlier
-    // V2 upgrade would only get the member unenrolled by the account recovery V2 upgrade.
-    membership.v2_upgrade_token = None;
-    membership.save(&conn).await?;
-
-    let event_type = if membership.reset_password_key.is_some() {
+    let event_type = if reset_password_key.is_some() {
         EventType::OrganizationUserResetPasswordEnroll
     } else {
         EventType::OrganizationUserResetPasswordWithdraw
     };
+    let invited = membership.has_status(MembershipStatus::Invited);
+    let member_id = membership.uuid.clone();
 
-    log_event(event_type, &membership.uuid, &org_id, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    if onboarding && let Some(key) = reset_password_key {
+        let membership = save_onboarding_enrollment(membership, key, &conn).await?;
+        if invited {
+            send_org_invite_accepted(&user, membership, &conn).await;
+        }
+    } else {
+        save_enrollment(membership, reset_password_key, &conn).await?;
+    }
+
+    log_event(event_type, &member_id, &org_id, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
     Ok(())
+}
+
+async fn save_enrollment(
+    mut member: Membership,
+    reset_password_key: Option<String>,
+    conn: &DbConn,
+) -> ApiResult<Membership> {
+    member.reset_password_key = reset_password_key;
+    // A new key already wraps the current user key and a withdrawal leaves none. An upgrade token left from an earlier
+    // V2 upgrade would only get the member unenrolled by the account recovery V2 upgrade.
+    member.v2_upgrade_token = None;
+    if !member.save_own_choice(member.status, conn).await? {
+        err!("The membership was changed in the meantime")
+    }
+    Ok(member)
+}
+
+/// Enrolls an account that is set up without a master password. Like upstream, that also accepts the invitation.
+pub(super) async fn save_onboarding_enrollment(
+    member: Membership,
+    reset_password_key: String,
+    conn: &DbConn,
+) -> ApiResult<Membership> {
+    if member.has_status(MembershipStatus::Invited) {
+        save_org_invite_acceptance(member, Some(reset_password_key), conn).await
+    } else {
+        save_enrollment(member, Some(reset_password_key), conn).await
+    }
 }
 
 // NOTE: It seems clients can't handle uppercase-first keys!!
@@ -4542,6 +4612,7 @@ mod tests {
                 members[i].status = status as i32;
                 members[i].reset_password_key = Some("key".into());
                 members[i].save(&conn).await.unwrap();
+                members[i].rotate_recovery_key(&conn).await.unwrap();
             }
             let data = GetOrgUserData {
                 include_collections: None,

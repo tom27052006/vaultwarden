@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::CONFIG;
 use crate::api::core::webauthn_login;
 use crate::db::DbConn;
-use crate::db::models::{Device, Membership, SsoUser, User};
+use crate::db::models::{Device, Membership, MembershipStatus, OrgPolicy, SsoUser, User};
 
 pub async fn build_sync_user_decryption(user: &User, device: &Device, conn: &DbConn) -> Value {
     let with_trusted =
@@ -17,7 +17,8 @@ pub async fn build_sync_user_decryption(user: &User, device: &Device, conn: &DbC
 }
 
 // Bitwarden only builds trusted-device options when SSO Identity context exists (authorization_code grant).
-// Do not return the Trusted information if there is no master password (otherwise onboarding does not allow setting one)
+// Do not return the Trusted information for a new account that needs a master password (otherwise onboarding does not
+// allow setting one)
 pub async fn build_token_user_decryption_options(
     user: &User,
     device: &Device,
@@ -58,12 +59,17 @@ pub async fn build_token_user_decryption_options(
         out["webAuthnPrfOptions"] = prf_options;
     }
 
-    if with_trusted && CONFIG.sso_trusted_device_encryption() && has_master_password {
+    let is_tde_active = CONFIG.sso_trusted_device_encryption();
+    // Once they are turned off, an account without a master password still needs a trusted device to set one
+    let is_tde_offboarding = !is_tde_active && !has_master_password && device.is_trusted();
+
+    if with_trusted && (is_tde_offboarding || is_tde_active && !needs_master_password(user, conn).await) {
         let mut trusted = json!({
-            "hasAdminApproval": false,
+            // Without a master password, the clients take an account for a new one while this is false
+            "hasAdminApproval": !has_master_password && !user.is_invited(),
             "hasLoginApprovingDevice": has_login_approving_device(user, device, conn).await,
-            "hasManageResetPasswordPermission": is_owner_admin(user, conn).await,
-            "isTdeOffboarding": false,
+            "hasManageResetPasswordPermission": Membership::user_manages_account_recovery(&user.uuid, conn).await,
+            "isTdeOffboarding": is_tde_offboarding,
         });
 
         if let Some(key) = device.encrypted_user_key.as_ref() {
@@ -83,12 +89,67 @@ pub async fn build_token_user_decryption_options(
     out
 }
 
-// Details on trusted settings:
-//  https://github.com/bitwarden/clients/blob/web-v2026.4.2/libs/auth/src/common/models/domain/user-decryption-options.ts#L114
-async fn is_owner_admin(user: &User, conn: &DbConn) -> bool {
-    Membership::find_confirmed_by_user(&user.uuid, conn).await.iter().any(|m| m.is_owner() || m.is_admin())
+/// Whether a user who has yet to set up the account needs a master password for it. The clients do without in several
+/// requests, of which none may fail, as nothing could unlock the account then. So it has to be certain beforehand that
+/// the user can join the organization, whose account recovery protects the account.
+async fn needs_master_password(user: &User, conn: &DbConn) -> bool {
+    if !user.is_invited() {
+        return false;
+    }
+    let Some(mut member) = Membership::find_in_trusted_device_organization(&user.uuid, conn).await else {
+        return true;
+    };
+    member.status = MembershipStatus::Accepted as i32;
+    OrgPolicy::check_user_allowed(&member, "join", conn).await.is_err()
 }
 
 async fn has_login_approving_device(user: &User, device: &Device, conn: &DbConn) -> bool {
     Device::find_by_user(&user.uuid, conn).await.iter().any(|d| d.uuid != device.uuid && d.can_approve_trusted_login())
+}
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::{
+        models::{OrgPolicyType, Organization},
+        test_db,
+    };
+
+    #[test]
+    fn only_the_named_organization_does_without_a_master_password() {
+        const NAMED: &str = "11111111-2222-3333-4444-555555555555";
+        let config = [
+            ("SSO_ENABLED", "true"),
+            ("SSO_AUTHORITY", "https://sso.example.com"),
+            ("SSO_CLIENT_ID", "vaultwarden"),
+            ("SSO_CLIENT_SECRET", "secret"),
+            ("SSO_TRUSTED_DEVICE_ENCRYPTION", "true"),
+            ("SSO_TRUSTED_DEVICE_ORGANIZATION", NAMED),
+            ("SMTP_HOST", "localhost"),
+            ("SMTP_FROM", "vaultwarden@example.com"),
+        ];
+        test_db::run_with_config(&config, async |db| {
+            let conn = db.conn();
+            let mut user = User::new("user@example.com", None);
+            user.save(&conn).await.unwrap();
+            let device = Device::new(String::from("device").into(), user.uuid.clone(), String::from("Device"), 9);
+
+            // Any user can create an organization that enrolls whom it invites. It must not get their user key.
+            for (id, offered) in [("99999999-2222-3333-4444-555555555555", false), (NAMED, true)] {
+                let public_key = Some(String::from("public"));
+                let mut org = Organization::new(String::from("Org"), "billing@example.com", None, public_key);
+                org.uuid = String::from(id).into();
+                org.save(&conn).await.unwrap();
+                let enroll = String::from(r#"{"autoEnrollEnabled":true}"#);
+                let mut policy = OrgPolicy::new(org.uuid.clone(), OrgPolicyType::ResetPassword, true, enroll);
+                policy.save(&conn).await.unwrap();
+                let mut member = Membership::new(user.uuid.clone(), org.uuid, None);
+                member.status = MembershipStatus::Invited as i32;
+                member.save(&conn).await.unwrap();
+
+                let options = build_token_user_decryption_options(&user, &device, true, &conn).await;
+                assert_eq!(options.get("trustedDeviceOption").is_some(), offered);
+            }
+        });
+    }
 }
